@@ -74,6 +74,61 @@ static void XGL_TimeRefresh_f (void)
     if (elapsed > 0) Con_Printf("%f seconds (%f fps)\n", elapsed, 128 / elapsed);
 }
 
+/* xgl_quality ultralow|low|medium|high|ultra sets the detail settings together, as a
+ * rough tier. It is a command, not a setting: it takes effect where it
+ * stands among the others, so a setting given after it changes that one
+ * setting and leaves the rest of the tier, and one given before it is
+ * replaced. Medium is what the settings are to begin with. */
+static const char *const xgl_quality_settings[] = {
+    "xgl_subdivide", "xgl_detailerror", "xgl_detailedge", "xgl_detailface", "xgl_detaildensity",
+    "xgl_detailtris", "xgl_detaildistance", "xgl_detailbuild", "xgl_shapes",
+    "xgl_alias_subdivide", "xgl_entity_triangles", "xgl_sprite_cells", "xgl_hudpieces"
+};
+#define XGL_QUALITY_SETTINGS ((int)(sizeof(xgl_quality_settings) / sizeof(xgl_quality_settings[0])))
+static const struct {
+    const char *name;
+    const char *values[XGL_QUALITY_SETTINGS];
+} xgl_quality_tiers[] = {
+    {"ultralow", {"256", "48", "48",   "32",  "30",   "256",  "256",   "32", "1", "0",     "0",  "2",  "4"}},
+    {"low",    {"256", "32", "32",   "64",  "60",   "512",  "320",   "48", "1", "0",     "0",  "4",  "8"}},
+    {"medium", {"128", "16", "16",  "192", "160",  "3072",  "512",  "128", "1", "1",   "512",  "8", "16"}},
+    {"high",   { "64", "10", "10",  "384", "320", "12288", "1024",  "512", "1", "2",  "2048", "12", "32"}},
+    {"ultra",  { "32",  "6",  "6", "1024", "640", "32768", "2048", "2048", "1", "2", "16384", "16", "64"}}
+};
+/* Each tier is a guess at what one kind of Sun graphics hardware can draw,
+ * and may be asked for by that hardware's name. Medium is the ZX the
+ * renderer was made on. Sun's GBench figures give the SX about a quarter
+ * of the ZX's shaded triangles, and the CG12, in a slower machine, is taken
+ * as half of that again; the
+ * Creator3D and Elite3D are taken as some four and some forty times the ZX,
+ * on far faster processors. Only the ZX figures have been measured here. */
+static const struct { const char *name, *tier; } xgl_quality_names[] = {
+    {"cg", "ultralow"}, {"cg12", "ultralow"}, {"sx", "low"}, {"zx", "medium"},
+    {"creator", "high"}, {"creator3d", "high"}, {"elite", "ultra"}, {"elite3d", "ultra"}
+};
+static const char *xgl_quality_last = "medium";
+
+static void XGL_Quality_f (void)
+{
+    const char *tier;
+    int i, j;
+    if (Cmd_Argc() == 2) {
+        tier = Cmd_Argv(1);
+        for (i = 0; i < (int)(sizeof(xgl_quality_names) / sizeof(xgl_quality_names[0])); ++i)
+            if (!Q_strcasecmp(Cmd_Argv(1), (char *)xgl_quality_names[i].name)) tier = xgl_quality_names[i].tier;
+        for (i = 0; i < (int)(sizeof(xgl_quality_tiers) / sizeof(xgl_quality_tiers[0])); ++i) {
+            if (Q_strcasecmp((char *)tier, (char *)xgl_quality_tiers[i].name)) continue;
+            for (j = 0; j < XGL_QUALITY_SETTINGS; ++j)
+                Cvar_Set((char *)xgl_quality_settings[j], (char *)xgl_quality_tiers[i].values[j]);
+            xgl_quality_last = xgl_quality_tiers[i].name;
+            return;
+        }
+    }
+    Con_Printf("usage: xgl_quality ultralow | low | medium | high | ultra\n");
+    Con_Printf("or by hardware: cg12 (ultralow), sx (low), zx (medium), creator (high), elite (ultra)\n");
+    Con_Printf("last chosen: %s; settings given since may have changed it\n", xgl_quality_last);
+}
+
 void R_Init (void)
 {
     XGL_ProfileInit();
@@ -96,6 +151,7 @@ void R_Init (void)
     Cvar_RegisterVariable(&xgl_detaildensity);
     Cvar_RegisterVariable(&xgl_shapes);
     Cmd_AddCommand("timerefresh", XGL_TimeRefresh_f);
+    Cmd_AddCommand("xgl_quality", XGL_Quality_f);
     Cmd_AddCommand("pointfile", R_ReadPointFile_f);
     XGL_TextureInit();
     XGL_EntitiesInit();

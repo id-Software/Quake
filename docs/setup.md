@@ -18,11 +18,28 @@ modified-game checks remain enabled.
 
 Use a local display with the Sun ZX's 24-bit TrueColor visual and DGA access.
 The renderer requires hardware RGB, Z buffering, shading and two buffers.
+Where a board has more than one 24-bit TrueColor visual, as the Creator3D
+and Elite3D have, the one the hardware does not gamma-correct is chosen:
+Quake applies its own gamma, and in a corrected ("linear") visual the
+picture would be corrected twice and look washed out. Solaris is asked
+which is which; startup names the visual chosen, and `-visualid` overrides
+it. Startup also prints the gamma each such visual reports: a corrected
+visual is taken to report 1 and an uncorrected one about 2.2, and if a
+board turns out to report the other way round the picture will look washed
+out and `-visualid` with the other visual puts it right. On a board with one
+such visual, such as the ZX, nothing changes. This has not been run on
+those boards.
 `-display`, `-visualid`, `-width`, `-height`, `-winsize` and `-nomouse` select
 the display/window/input settings. The video menu offers window sizes.
 Original Quake console, save/load, demo, mouse sensitivity and key bindings
 remain in the shared engine. The software-only `lcd_x` interlaced framebuffer
 mode is not applied to XGL rendering.
+
+## Other Sun graphics hardware
+
+Which Sun boards run XGLQuake or are expected to, how it ran on an SX, and
+the `-xglanydevice` option for a device with less than those have are in
+[other Sun graphics hardware](hardware.md#other-sun-graphics-hardware).
 
 ## Troubleshooting
 

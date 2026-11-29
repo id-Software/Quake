@@ -48,6 +48,50 @@ Official Quake 1.00, 1.01, and 1.06 shareware PAK directories are recognized.
 See [game data and display setup](docs/setup.md) for alternate
 locations and shareware restrictions.
 
+### Quality
+
+`+xgl_quality` sets the renderer's detail settings together, as one of five
+rough tiers. Without it the renderer runs at **medium**. Only **medium** has
+been tested on real hardware (Sun ZX) and the others are pure guesses as to
+what might work, provided here as a starting point for your convenience. See [quality settings](docs/render.md).
+
+```sh
+./xglquake -winsize 640 480 +_snd_mixahead 0.3 +xgl_quality high
+```
+
+| Tier | Also called | In short |
+| --- | --- | --- |
+| `ultralow` | `cg12`, `cg` | The coarsest walls the renderer makes, detail only close by, a twelfth of medium's detail allowance. For a Sun CG12. |
+| `low` | `sx` | Coarse walls near the viewer only, original model triangles, a sixth of medium's detail allowance. For a Sun SX, or for the highest frame rate on a ZX. |
+| `medium` | `zx` | The default settings. The intended settings for a Sun ZX and SM61 processor. |
+| `high` | `creator` | Finer wall meshes to twice the range, four times the detail allowance, models subdivided twice. For a Creator3D. |
+| `ultra` | `elite` | The finest meshes the renderer makes, to four times the range, with ten times the detail allowance. For an Elite3D. Note that this does not take advantage of hardware texture mapping at this time. |
+
+A tier named after a board is a guess at settings for it, not a statement
+that the board works. Which boards are expected to run XGLQuake at all, which
+will not, and what each needs is listed under
+[other Sun graphics hardware](docs/hardware.md#other-sun-graphics-hardware):
+in short the ZX and the SX work, the Creator3D and Elite3D should, and the
+CG12 is unknown.
+
+`+xgl_quality sx` is the same as `+xgl_quality low`, and so on.
+
+Options take effect in the order given, and the last word wins. A setting
+after the tier changes that one setting and keeps the rest of the tier; a
+setting before it is replaced by the tier's value:
+
+```sh
+./xglquake +xgl_quality high +xgl_detailtris 4096
+```
+
+is `high` with a detail allowance of 4096. The same works in the console:
+`xgl_quality low`, and `xgl_quality` alone names the tiers.
+
+The tiers are first approximations and have not been timed on any machine.
+Quake saves the last four settings of the table in `config.cfg`, so after a
+run at another tier give `+xgl_quality` again, `medium` included, rather
+than leaving it out.
+
 ### Common options
 
 | Command-line option | Purpose |
