@@ -136,9 +136,9 @@ results. According to AI analysis, in the Sun ZX the frame rate moves in
 steps of whole retrace periods (12.7, 15.2, 19.1 FPS), so small savings may not
 change the result, however this stepped behavior is not observed directly in real results:
 
-Approximate XGLQuake 0.1.8/0.1.9 +timedemo 1 results at medium/normal quality (there was some variance
+Approximate XGLQuake 0.1.8 - 0.1.14 +timedemo 1 results at medium/normal quality (there was some variance
 between testing parameters in these runs so precision is off). This may not reflect
-current performance on the latest build and is for comparative information only.
+current performance on the latest build and is for rough comparison only.
 
 | Machine | CPU | SMP | Graphics | 320x240 | 640x480 |
 | --- | --- | --- | --- | --- | --- |
