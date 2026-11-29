@@ -88,10 +88,25 @@ Then collect a detailed profile with the same resolution and detail settings:
 
 Keep the console closed during playback and quit after each timedemo finishes.
 See [profiling details](docs/profile.md#profiling-details) for interpreting the
-results. On the Sun ZX the frame rate moves in steps of whole retrace periods
-(12.7, 15.2, 19.1 FPS), so small savings may not change the result.
+results. According to AI analysis, in the Sun ZX the frame rate moves in
+steps of whole retrace periods (12.7, 15.2, 19.1 FPS), so small savings may not
+change the result, however this stepped behavior is not observed directly in real results:
+
+Approximate XGLQuake 0.1.8/0.1.9 +timedemo 1 results at medium/normal quality (there was some variance
+between testing parameters in these runs so precision is off). This may not reflect
+current performance on the latest build and is for comparative information only.
+
+| Machine | CPU | SMP | Graphics | 320x240 | 640x480 |
+| --- | --- | --- | --- | --- | --- |
+| SS20 | 2x 125 MHz HyperSparc | off | SX | 10.3 | |
+| SS20 | 2x 125 MHz HyperSparc | on | SX | 10.6 | |
+| SS20 | 200 MHz HyperSparc | off | SX | 12.6 | |
+| SS10 | 60MHz SuperSparc | off | ZX | 22.7 | 17.3 |
+| SS20 | 200 MHz HyperSparc | off | ZX | 25.2 | 17.6 |
+| U1 | 200 MHz UltraSparc | off | Creator3D | 38 | 29 |
 
 ## Hardware
+
 ### XGL benchmark
 
 [xglbench](xglbench/README.md) tests basic graphics-card functionality and
