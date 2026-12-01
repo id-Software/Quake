@@ -403,6 +403,7 @@ static void reset_test(void)
     r_fullbright.value = chase_active.value = 0;
     r_drawentities.value = r_drawviewmodel.value = 1;
     xgl_alias_subdivide.value = 0;
+    xgl_weapon_subdivide.value = 0;
     xgl_sprite_cells.value = 2;
     xgl_entity_triangles.value = 2048;
     xgl_playercolors.value = 1;
@@ -672,6 +673,64 @@ static void test_view_weapon_scope(void)
     assert(!captured_count);
     assert(profile_draw_calls[XGL_PROFILE_DRAW_WEAPON_DRAW] == 2);
     assert(!profile_draw_active);
+}
+
+/* The view weapon is subdivided as its own setting says and no otherwise:
+ * not by the other models' setting, not for want of their allowance, and
+ * without taking any of it. */
+static void test_weapon_subdivision(void)
+{
+    aliashdr_t *header;
+    int pass;
+    reset_test();
+    header = make_alias(3);
+    header->frames[0].numposes = 1;
+    cl.viewent = cl_entities[1];
+    cl.viewent.colormap = vid.colormap;
+    cl.stats[STAT_HEALTH] = 100;
+    /* The other models are divided twice, with allowance to spare: the
+     * weapon keeps its one triangle, first drawn and from its caches. */
+    xgl_alias_subdivide.value = 2;
+    xgl_entity_triangles.value = 2048;
+    for (pass = 0; pass < 2; ++pass) {
+        captured_count = 0;
+        XGL_DrawViewModel();
+        assert(captured_count == 3 && !xgl_entity_extra_used);
+    }
+    /* Asked for, it is divided with no allowance at all, and whatever the
+     * other models' setting. */
+    xgl_alias_subdivide.value = 0;
+    xgl_entity_triangles.value = 0;
+    xgl_weapon_subdivide.value = 1;
+    for (pass = 0; pass < 2; ++pass) {
+        captured_count = 0;
+        XGL_DrawViewModel();
+        assert(captured_count == 12 && !xgl_entity_extra_used);
+    }
+    xgl_weapon_subdivide.value = 2;
+    captured_count = 0;
+    XGL_DrawViewModel();
+    assert(captured_count == 48);
+    xgl_weapon_subdivide.value = 7; /* No deeper than twice. */
+    captured_count = 0;
+    XGL_DrawViewModel();
+    assert(captured_count == 48);
+    /* With allowance for just one model divided once, a model in view has
+     * it, and the weapon drawn after it is divided all the same. */
+    xgl_weapon_subdivide.value = 1;
+    xgl_alias_subdivide.value = 1;
+    xgl_entity_triangles.value = 3;
+    cl_entities[1].origin[1] = 40;
+    cl_visedicts[0] = &cl_entities[1];
+    cl_numvisedicts = 1;
+    captured_count = 0;
+    draw_entities();
+    assert(captured_count == 12 && xgl_entity_extra_used == 3);
+    captured_count = 0;
+    XGL_DrawViewModel();
+    assert(captured_count == 12 && xgl_entity_extra_used == 3);
+    cl_numvisedicts = 0;
+    XGL_EntitiesShutdown();
 }
 
 static void test_entity_profile_categories(void)
@@ -2237,6 +2296,7 @@ int main(void)
     test_alias_primitive_winding();
     test_sprite_groups_coverage_axes();
     test_view_weapon_scope();
+    test_weapon_subdivision();
     test_entity_profile_categories();
     test_alias_lighting_selection();
     test_nested_alias_profile_paths();

@@ -64,7 +64,7 @@ what might work, provided here as a starting point for your convenience. See [qu
 | `ultralow` | `cg12`, `cg` | The coarsest walls the renderer makes, detail only close by, a twelfth of medium's detail allowance. For a Sun CG12. |
 | `low` | `sx` | Coarse walls near the viewer only, original model triangles, a sixth of medium's detail allowance. For a Sun SX, or for the highest frame rate on a ZX. |
 | `medium` | `zx` | The default settings. The intended settings for a Sun ZX and SM61 processor. |
-| `high` | `creator` | Finer wall meshes to twice the range, four times the detail allowance, models subdivided twice. For a Creator3D. |
+| `high` | `creator` | Finer wall meshes to twice the range, four times the detail allowance, models subdivided twice and the weapon in hand once. For a Creator3D. |
 | `ultra` | `elite` | The finest meshes the renderer makes, to four times the range, with ten times the detail allowance. For an Elite3D. Note that this does not take advantage of hardware texture mapping at this time. |
 
 A tier named after a board is a guess at settings for it, not a statement
@@ -88,7 +88,8 @@ is `high` with a detail allowance of 4096. The same works in the console:
 `xgl_quality low`, and `xgl_quality` alone names the tiers.
 
 The tiers are first approximations and have not been timed on any machine.
-Quake saves the last four settings of the table in `config.cfg`, so after a
+Quake saves four of a tier's settings in `config.cfg`: `xgl_alias_subdivide`,
+`xgl_entity_triangles`, `xgl_sprite_cells` and `xgl_hudpieces`. So after a
 run at another tier give `+xgl_quality` again, `medium` included, rather
 than leaving it out.
 
@@ -99,6 +100,7 @@ than leaving it out.
 | `-winsize 640 480` | Set the window size. |
 | `+_snd_mixahead 0.3` | Buffer 0.3 seconds of audio; see [audio](#solaris-audio-and-hardware-interfaces). |
 | `+xgl_alias_subdivide 0` | Keep original model triangles without extra subdivision. |
+| `+xgl_weapon_subdivide 1` | Divide the triangles of the weapon in hand in four, for more of its skin's detail at several hundred triangles a frame; 2 divides them again. By default, and below `high`, the weapon keeps its original triangles. |
 | `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
 | `+xgl_smp 0` | Select serial vertex preparation. The default detects multiple CPUs. Use 1 to request a helper. |
 | `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
@@ -109,7 +111,7 @@ than leaving it out.
 | `+xgl_profile 0` | Disable profiling for FPS measurements. Use 1 for summary timings or 2 for detail. |
 
 More detail draws more triangles and costs frame rate: a larger
-`xgl_detailtris` or `xgl_alias_subdivide` adds detail, and so does a
+`xgl_detailtris`, `xgl_alias_subdivide` or `xgl_weapon_subdivide` adds detail, and so does a
 *smaller* `xgl_detailerror`, `xgl_detailedge` or `xgl_subdivide`. The detail
 allowance is not a cap on all drawn triangles. See
 [world detail](docs/render.md#world-detail) for how triangles are placed and

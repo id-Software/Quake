@@ -34,6 +34,7 @@ What each tier sets:
 | `xgl_detailbuild` | 32 | 48 | 128 | 512 | 2048 |
 | `xgl_shapes` | 1 | 1 | 1 | 1 | 1 |
 | `xgl_alias_subdivide` | 0 | 0 | 1 | 2 | 2 |
+| `xgl_weapon_subdivide` | 0 | 0 | 0 | 1 | 2 |
 | `xgl_entity_triangles` | 0 | 0 | 512 | 2048 | 16384 |
 | `xgl_sprite_cells` | 2 | 4 | 8 | 12 | 16 |
 | `xgl_hudpieces` | 4 | 8 | 16 | 32 | 64 |
@@ -60,9 +61,10 @@ what limits `ultra`.
 | `xgl_detaildistance` | 512 | Distance within which faces are considered for detail and water uses its finer grid. |
 | `xgl_detailbuild` | 128 | Detailed-mesh triangles built per frame; one mesh is always allowed, 0 removes the limit. |
 | `xgl_shapes` | 1 | Cut walls along the shapes of their textures where a texture has them; 0 draws every wall as a smooth mesh. See [texture shapes](#texture-shapes). |
-| `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. |
+| `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand has its own setting. |
+| `xgl_weapon_subdivide` | 0 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
 | `xgl_alias_strips` | 4 | Fewest triangles a run of a model's triangles must have to be sent as a triangle strip; 0 sends every triangle separately. |
-| `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame; original model triangles remain. |
+| `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame, for every model but the weapon in hand; original model triangles remain. |
 | `xgl_sprite_cells` | 8 | Sample grid per sprite dimension, clamped to 2–16. |
 | `xgl_playercolors` | 1 | Apply original player shirt/pants palette translations to sampled skins. |
 | `xgl_ambient` | 1 | Ambient contribution, clamped to 0–1; below 1 keeps the world illuminated. |
@@ -409,6 +411,17 @@ that the shrunken weapon is clipped exactly where it used to be. As a side
 effect, other models closer than four units to the eye are no longer cut
 away; particles keep the four-unit limit.
 
+The weapon keeps its original triangles unless `xgl_weapon_subdivide` says
+otherwise: 1 divides each in four and 2 in sixteen, as `xgl_alias_subdivide`
+does for other models. It is a setting of its own because the weapon is in
+every frame and the cost is steady: the shareware weapons have 54 to 190
+triangles, so one division adds 162 to 570 triangles to every frame and two
+add 810 to 2,850. The weapon used to share the other models' setting and to
+be given what was left of their allowance, so at the default allowance the
+same weapon was divided in some frames and not in others, and the four
+largest never were. The `high` tier divides it once and `ultra` twice;
+`medium` and below leave it alone.
+
 ### Animated models
 
 Sampled skin colors are cached per model, skin, subdivision depth and player
@@ -422,6 +435,7 @@ caches cannot be built is drawn by direct recursion instead.
 
 `xgl_alias_subdivide` and `xgl_entity_triangles` bound the extra triangles.
 The allowance is spent in visible-list order whatever the drawing order.
+The [view weapon](#view-weapon) is apart from both.
 
 A model's drawing commands name most of its vertices several times: once
 for each strip or fan that passes through, and again where the skin has a

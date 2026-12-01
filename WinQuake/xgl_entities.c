@@ -47,6 +47,11 @@ float r_avertexnormals[XGL_VERTEX_NORMALS][3] = {
 };
 
 static cvar_t xgl_alias_subdivide = {"xgl_alias_subdivide", "1", true, false, 0, NULL};
+/* How many times the view weapon's triangles are divided in four, 0 to 2:
+ * its own setting, apart from the other models'. Subdividing it costs
+ * several hundred triangles in every frame, so it keeps its original
+ * triangles unless asked. */
+static cvar_t xgl_weapon_subdivide = {"xgl_weapon_subdivide", "0", false, false, 0, NULL};
 static cvar_t xgl_sprite_cells = {"xgl_sprite_cells", "8", true, false, 0, NULL};
 static cvar_t xgl_entity_triangles = {"xgl_entity_triangles", "512", true, false, 0, NULL};
 static cvar_t xgl_playercolors = {"xgl_playercolors", "1", true, false, 0, NULL};
@@ -1397,6 +1402,7 @@ void XGL_EntitiesInit(void)
     int i;
     XGL_EntitiesShutdown();
     Cvar_RegisterVariable(&xgl_alias_subdivide);
+    Cvar_RegisterVariable(&xgl_weapon_subdivide);
     Cvar_RegisterVariable(&xgl_sprite_cells);
     Cvar_RegisterVariable(&xgl_entity_triangles);
     Cvar_RegisterVariable(&xgl_playercolors);
@@ -1530,12 +1536,14 @@ static int XGL_AliasDepth(entity_t *entity, int triangles)
 {
     vec3_t distance;
     int depth, extra, budget;
+    /* The view weapon has what its own setting says, whatever else is in
+     * view: it is neither held to the other models' allowance, which it
+     * used to be given the leavings of, nor counted against it. */
+    if (entity == &cl.viewent) return XGL_EntitySetting(xgl_weapon_subdivide.value, 0, 2);
     depth = XGL_EntitySetting(xgl_alias_subdivide.value, 0, 2);
     VectorSubtract(entity->origin, r_origin, distance);
-    if (entity != &cl.viewent) {
-        if (DotProduct(distance, distance) > 512.0f * 512.0f) depth = 0;
-        else if (depth > 1 && DotProduct(distance, distance) > 192.0f * 192.0f) depth = 1;
-    }
+    if (DotProduct(distance, distance) > 512.0f * 512.0f) depth = 0;
+    else if (depth > 1 && DotProduct(distance, distance) > 192.0f * 192.0f) depth = 1;
     budget = XGL_EntitySetting(xgl_entity_triangles.value, 0, 32768);
     while (depth > 0) {
         extra = triangles * ((1 << (2 * depth)) - 1);
