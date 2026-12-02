@@ -102,6 +102,7 @@ than leaving it out.
 | `+xgl_alias_subdivide 0` | Keep original model triangles without extra subdivision. |
 | `+xgl_weapon_subdivide 1` | Divide the triangles of the weapon in hand in four, for more of its skin's detail at several hundred triangles a frame; 2 divides them again. By default, and below `high`, the weapon keeps its original triangles. |
 | `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
+| `+xgl_alias_fit 0` | Color each corner of a model's triangles from the one skin texel it lands on. By default the corners have the colors that fit the skin best, worked out as a map loads; see [model colors](docs/render.md#model-colors). |
 | `+xgl_smp 0` | Select serial vertex preparation. The default detects multiple CPUs. Use 1 to request a helper. |
 | `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
 | `+xgl_detailerror 16` | Set how much a texture or shadow must differ before it is given more triangles; larger is coarser. |

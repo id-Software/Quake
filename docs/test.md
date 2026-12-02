@@ -30,6 +30,25 @@ not bent by its scale, that of a face made once for each side only the
 side facing the viewer is drawn, and that the weapon in hand is divided as
 its own setting says, whatever the other models' setting and allowance,
 and takes nothing from that allowance.
+The fit tests give `xgl_aliasfit.c` made-up skins. A plain skin comes out
+plain, and a speck under a corner does not color it. A band of light
+between corners is fitted to within 2% of the least misfit there could be,
+found the long way by solving every corner's equation outright, and better
+than either the texels under the corners or the means around them, at each
+depth of subdivision. Triangles and their corners come in the renderer's
+order; corners have only the skin's own colors, translated where there is
+a translation; a skin repeats beyond its edges; and where nothing can be
+fitted, or memory runs out at any request, nothing is written.
+The entity tests check what is done with the fits, with the fitting itself
+stood in for: that they are made when a map loads, for each skin and each
+of its frames at each depth the settings allow, the weapon at its own, from
+a copy of the model's commands with sound let go; that a model then drawn
+has them corner for corner with no texel read, when first drawn, from its
+kept mesh and from a worker; that they outlast the few kept sets of colors
+and the map, go when their skin is loaded anew, and are bounded in number
+and in bytes with none of a loading map's own giving way to another; and
+that a failure, a skin with holes, a player's colors and the setting
+changed in play are each dealt with once.
 The shape tests examine made-up textures: which have shapes and which do
 not, bands, sloping edges, where a repeat begins, and the frames of an
 animated texture. A sign 32 texels square must be divided cut for cut as

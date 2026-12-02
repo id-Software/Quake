@@ -64,6 +64,7 @@ what limits `ultra`.
 | `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand has its own setting. |
 | `xgl_weapon_subdivide` | 0 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
 | `xgl_alias_strips` | 4 | Fewest triangles a run of a model's triangles must have to be sent as a triangle strip; 0 sends every triangle separately. |
+| `xgl_alias_fit` | 1 | Give the corners of a model's triangles the colors that fit its skin best, worked out when a map loads; 0 gives each the texel it lands on. A change takes full effect at the next map load. See [model colors](#model-colors). |
 | `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame, for every model but the weapon in hand; original model triangles remain. |
 | `xgl_sprite_cells` | 8 | Sample grid per sprite dimension, clamped to 2–16. |
 | `xgl_playercolors` | 1 | Apply original player shirt/pants palette translations to sampled skins. |
@@ -421,6 +422,42 @@ be given what was left of their allowance, so at the default allowance the
 same weapon was divided in some frames and not in others, and the four
 largest never were. The `high` tier divides it once and `ultra` twice;
 `medium` and below leave it alone.
+
+### Model colors
+
+A model shows its skin only at the corners of its triangles; the device runs
+the colors evenly between. The corner colors are found all together, as
+those whose run across the triangles differs least from the skin, summed in
+squares over every texel under the model (`xgl_aliasfit.c`).
+
+The two simpler choices are both worse. The texel a corner lands on, which
+`xgl_alias_fit 0` gives it, depends on the luck of one texel in a skin full
+of grain: a corner on a dark speck darkens everything around it, and the
+grenade launcher in hand comes out nearly black. The mean of the skin around
+a corner is steady but flat, since the run between corners is a blur
+already. The fit makes a corner lighter than the skin is there where the
+skin is lighter between corners, so that the run between is nearer right.
+Drawn as they sit in the view, undivided, the shareware weapons differ from
+their skins read at every pixel by 16.6 of 255 on average with one texel a
+corner, 12.4 with means and 11.7 with the fit; the nine monsters at 110
+units by 18.0, 15.8 and 14.6. The means keep half to three fifths of the
+skin's contrast there and the fit about seven tenths, as one texel does.
+
+Corners at one place on the skin have one color, whichever triangles they
+belong to. Each is kept as the nearest of the skin's own colors, a palette
+index like any texel, so nothing after it changes and no frame is slower.
+
+The fits are made when a map loads, for every skin of every model the map
+names, at each depth of subdivision the settings then allow the model: a
+weapon in hand (a model named `progs/v_...`) at `xgl_weapon_subdivide`, any
+other at depth 0 and at each depth up to `xgl_alias_subdivide` that the
+`xgl_entity_triangles` allowance could give it. The console says how many
+were made and how long they took. A fit lasts as long as its skin stays
+loaded, so a later map makes only those of models not met before. One not
+foreseen when the map loaded, a player's colors or a depth allowed by a
+setting changed since, is made when the model is first drawn so. There is
+room for 256 fits in at most 1 MiB; the shareware episode's 61 models take
+54 KiB at the default settings. A skin with holes has no fit.
 
 ### Animated models
 

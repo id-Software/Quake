@@ -274,6 +274,17 @@ int XGL_BrushEntityLights(entity_t *entity);
 void XGL_DrawWater(void);
 void XGL_AliasPrepareFrame(void);
 void XGL_AliasFinishFrame(void);
+/* When a map and its models have loaded: the colors that fit each model's
+ * skin best are worked out here, so that no frame waits for them. */
+void XGL_AliasNewMap(void);
+/* xgl_aliasfit.c: three palette indices for each triangle a model's
+ * commands come to at a depth of subdivision, in drawing order: the corner
+ * colors whose run between the corners is nearest the skin. Returns 0,
+ * having written nothing, if none can be made. */
+int XGL_AliasFit(const int *commands, int vertices, int depth,
+                 const byte *texels, int width, int height,
+                 const byte *translation, const byte *palette,
+                 byte *indices, int faces);
 /* Entity drawing is split by native state so that R_RenderView can order
  * the frame with as few lit/unlit changes as possible. */
 void XGL_DrawBrushEntities(int lit);

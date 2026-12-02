@@ -52,6 +52,9 @@ static cvar_t xgl_alias_subdivide = {"xgl_alias_subdivide", "1", true, false, 0,
  * several hundred triangles in every frame, so it keeps its original
  * triangles unless asked. */
 static cvar_t xgl_weapon_subdivide = {"xgl_weapon_subdivide", "0", false, false, 0, NULL};
+/* Whether a model's corners have the colors that fit its skin best
+ * (xgl_aliasfit.c) or, at 0, each the texel it lands on. */
+static cvar_t xgl_alias_fit = {"xgl_alias_fit", "1", false, false, 0, NULL};
 static cvar_t xgl_sprite_cells = {"xgl_sprite_cells", "8", true, false, 0, NULL};
 static cvar_t xgl_entity_triangles = {"xgl_entity_triangles", "512", true, false, 0, NULL};
 static cvar_t xgl_playercolors = {"xgl_playercolors", "1", true, false, 0, NULL};
@@ -82,7 +85,8 @@ typedef struct {
 
 typedef struct {
     int material, depth, command_words, triangle_count, translated, ready;
-    int visible_triangles;
+    /* fit: made while the colors were to be fitted to the skin. */
+    int visible_triangles, fit;
     /* generation: the loaded model these commands were last matched against;
      * zero when the model carries no identity record. */
     unsigned int revision, used, command_hash, generation;
@@ -108,6 +112,10 @@ typedef struct {
     /* NULL for sprites. The fallback's normals are in world space, where the
      * direction toward the fill light is the same along every axis. */
     const xgl_alias_shade_t *shade;
+    /* While the cache entry is being filled: three palette indices for each
+     * of its triangles, to be taken in place of the texels under their
+     * corners; NULL to sample. */
+    const byte *fit;
     int index, building, opaque, count;
     xgl_vertex_t vertices[XGL_ENTITY_BATCH_VERTICES];
 } xgl_alias_draw_t;
@@ -301,6 +309,8 @@ static xgl_alias_cache_t xgl_alias_cache[XGL_ALIAS_CACHE_SLOTS];
 static size_t xgl_alias_cache_bytes = sizeof(xgl_alias_cache);
 static unsigned int xgl_alias_cache_used;
 
+static void XGL_FreeAliasFits(void);
+
 static void XGL_FreeAliasColors(xgl_alias_cache_t *cache)
 {
     free(cache->commands);
@@ -321,6 +331,7 @@ void XGL_EntitiesShutdown(void)
     for (i = 0; i < XGL_ALIAS_TOPOLOGY_SLOTS; ++i)
         XGL_FreeAliasTopology(&xgl_alias_topologies[i]);
     xgl_alias_topology_used = 0;
+    XGL_FreeAliasFits();
 }
 
 static int XGL_OldestAliasColors(void)
@@ -344,7 +355,10 @@ static xgl_alias_cache_t *XGL_FindAliasColors(const aliashdr_t *header,
     xgl_alias_cache_t *cache;
     unsigned int revision;
     size_t bytes;
-    int count, consumed, triangles, words, i, slot;
+    int count, consumed, triangles, words, i, slot, fit;
+    /* Colors sampled and colors fitted are different entries: the setting
+     * may change while both are in the cache. */
+    fit = xgl_alias_fit.value != 0;
     revision = XGL_TextureRevision(material);
     if (!revision || depth < 0 || depth > 2 || header->poseverts < 3 ||
         header->poseverts > MAXALIASTRIS * 3 ||
@@ -379,7 +393,7 @@ static xgl_alias_cache_t *XGL_FindAliasColors(const aliashdr_t *header,
         cache = &xgl_alias_cache[i];
         if (!cache->colors) { if (slot < 0) slot = i; continue; }
         if (cache->material != material || cache->revision != revision ||
-            cache->depth != depth || cache->command_words != words ||
+            cache->depth != depth || cache->fit != fit || cache->command_words != words ||
             cache->translated != (translation != NULL) ||
             cache->triangle_count != triangles) continue;
         if (translation && memcmp(cache->translation, translation, 256)) continue;
@@ -423,6 +437,7 @@ static xgl_alias_cache_t *XGL_FindAliasColors(const aliashdr_t *header,
     if (translation) memcpy(cache->translation, translation, 256);
     cache->translated = translation != NULL;
     cache->material = material; cache->revision = revision; cache->depth = depth;
+    cache->fit = fit;
     cache->command_words = words; cache->triangle_count = triangles;
     cache->used = xgl_alias_cache_used; cache->bytes = bytes;
     xgl_alias_cache_bytes += bytes;
@@ -433,6 +448,223 @@ static xgl_alias_cache_t *XGL_AliasColors(const aliashdr_t *header, int material
                                          int depth, const byte *translation)
 {
     return XGL_FindAliasColors(header, material, depth, translation, 1);
+}
+
+/* The colors that fit a model's skin best (xgl_aliasfit.c), for each skin
+ * and depth of subdivision it may be drawn at: three palette indices for
+ * each triangle, in the order the sampled colors are kept. They are worked
+ * out when a map loads, for every model it names, so that no frame waits
+ * for them; one that was not foreseen then, a player's colors or a depth
+ * the settings did not allow for, is worked out when it is first drawn.
+ * The sampled-color cache above holds only the few models lately drawn and
+ * fills an entry from here whenever it makes one. A fit is good for as long
+ * as the skin it was made from. */
+#define XGL_ALIAS_FIT_SLOTS 256
+#define XGL_ALIAS_FIT_BYTES (1024UL * 1024UL)
+#define XGL_ALIAS_FIT_TRANSLATION 256
+typedef struct {
+    int material, depth, command_words, triangle_count, translated, fitted;
+    unsigned int revision, command_hash, used;
+    /* The translation, if there is one, and then the indices, if a fit
+     * could be made: none can of a skin with holes, or without memory. */
+    byte *block;
+    size_t bytes;
+} xgl_alias_fit_t;
+static xgl_alias_fit_t xgl_alias_fits[XGL_ALIAS_FIT_SLOTS];
+static int xgl_alias_fit_count, xgl_alias_fits_made;
+static size_t xgl_alias_fit_bytes;
+/* Fits last used no later than xgl_alias_fit_map may give way to new ones:
+ * while a map's are being made that is those of the maps before, and
+ * afterward all of them. */
+static unsigned int xgl_alias_fit_used, xgl_alias_fit_map = ~0U;
+
+static void XGL_FreeAliasFit(int index)
+{
+    free(xgl_alias_fits[index].block);
+    xgl_alias_fit_bytes -= xgl_alias_fits[index].bytes;
+    xgl_alias_fits[index] = xgl_alias_fits[--xgl_alias_fit_count];
+    memset(&xgl_alias_fits[xgl_alias_fit_count], 0, sizeof(xgl_alias_fits[0]));
+}
+
+static void XGL_FreeAliasFits(void)
+{
+    while (xgl_alias_fit_count) XGL_FreeAliasFit(xgl_alias_fit_count - 1);
+    xgl_alias_fit_used = 0;
+    xgl_alias_fit_map = ~0U;
+}
+
+static const byte *XGL_AliasFitIndices(const xgl_alias_fit_t *fit)
+{
+    if (!fit->fitted) return NULL;
+    return fit->block + (fit->translated ? XGL_ALIAS_FIT_TRANSLATION : 0);
+}
+
+/* Room for one more of this size: the least lately used of those that may
+ * give way go first. */
+static int XGL_AliasFitRoom(size_t bytes)
+{
+    int i, oldest;
+    if (bytes > XGL_ALIAS_FIT_BYTES) return 0;
+    while (xgl_alias_fit_count == XGL_ALIAS_FIT_SLOTS ||
+           bytes > XGL_ALIAS_FIT_BYTES - xgl_alias_fit_bytes) {
+        oldest = -1;
+        for (i = 0; i < xgl_alias_fit_count; ++i)
+            if (xgl_alias_fits[i].used <= xgl_alias_fit_map &&
+                (oldest < 0 || xgl_alias_fits[i].used < xgl_alias_fits[oldest].used)) oldest = i;
+        if (oldest < 0) return 0;
+        XGL_FreeAliasFit(oldest);
+    }
+    return 1;
+}
+
+/* The fit of a skin to a model's commands at one depth, made now if it has
+ * not been: its indices, or NULL where there is none to be had. The
+ * commands are named by their length and hash, as the sampled-color cache
+ * names them; they themselves are read only to make a fit, and must then
+ * be where servicing sound cannot move them. */
+static const byte *XGL_AliasFitted(const int *commands, int vertices, int material,
+                                   unsigned int revision, int depth, unsigned int hash,
+                                   int words, int triangles, const byte *translation)
+{
+    xgl_alias_fit_t *fit;
+    const byte *texels;
+    byte *block;
+    size_t bytes;
+    int i, width, height, fitted;
+    for (i = 0, fit = xgl_alias_fits; i < xgl_alias_fit_count; ++i, ++fit) {
+        if (fit->material != material || fit->revision != revision || fit->depth != depth ||
+            fit->command_hash != hash || fit->command_words != words ||
+            fit->triangle_count != triangles || fit->translated != (translation != NULL)) continue;
+        if (translation && memcmp(fit->block, translation, XGL_ALIAS_FIT_TRANSLATION)) continue;
+        fit->used = ++xgl_alias_fit_used;
+        return XGL_AliasFitIndices(fit);
+    }
+    bytes = (size_t)triangles * 3 + (translation ? XGL_ALIAS_FIT_TRANSLATION : 0);
+    if (!XGL_AliasFitRoom(bytes)) return NULL;
+    block = (byte *)malloc(bytes);
+    fitted = 0;
+    if (block) {
+        texels = XGL_TextureTexels(material, &width, &height);
+        fitted = texels && XGL_AliasFit(commands, vertices, depth, texels, width, height,
+            translation, xgl_palette, block + (translation ? XGL_ALIAS_FIT_TRANSLATION : 0), triangles);
+        if (translation) memcpy(block, translation, XGL_ALIAS_FIT_TRANSLATION);
+        else if (!fitted) { free(block); block = NULL; }
+    } else if (translation) return NULL;
+    /* That none could be made is kept too, and not tried again. */
+    fit = &xgl_alias_fits[xgl_alias_fit_count++];
+    memset(fit, 0, sizeof(*fit));
+    fit->material = material; fit->revision = revision; fit->depth = depth;
+    fit->command_hash = hash; fit->command_words = words; fit->triangle_count = triangles;
+    fit->translated = translation != NULL; fit->fitted = fitted;
+    fit->block = block; fit->bytes = block ? bytes : 0;
+    fit->used = ++xgl_alias_fit_used;
+    xgl_alias_fit_bytes += fit->bytes;
+    if (fitted) ++xgl_alias_fits_made;
+    return XGL_AliasFitIndices(fit);
+}
+
+/* What a sampled-color entry about to be filled is to be filled from: the
+ * fit, or NULL for the texels under its corners. The entry has its own
+ * copy of the commands. */
+static const byte *XGL_AliasFitFor(const xgl_alias_cache_t *cache, int vertices)
+{
+    if (!cache->fit) return NULL;
+    return XGL_AliasFitted(cache->commands, vertices, cache->material, cache->revision,
+                           cache->depth, cache->command_hash, cache->command_words,
+                           cache->triangle_count, cache->translated ? cache->translation : NULL);
+}
+
+/* A map has loaded, and its models with it. Their fits are made now, each
+ * skin of each model at each depth the settings as they stand may draw it
+ * at: the weapons in hand at theirs, and the others at any that the
+ * triangle allowance leaves them. Those made for a map before are kept
+ * where the skin is still the same, and cost nothing here. */
+void XGL_AliasNewMap(void)
+{
+    model_t *model;
+    aliashdr_t *header;
+    const xgl_alias_identity_t *identity;
+    const int *commands, *cursor;
+    int *copy;
+    double start;
+    unsigned int hash, revision;
+    int materials[MAX_SKINS * 4];
+    int i, j, k, count, consumed, words, triangles, vertices, skins, material_count;
+    int depth, deepest, weapon, budget, before;
+    for (i = xgl_alias_fit_count - 1; i >= 0; --i)
+        if (XGL_TextureRevision(xgl_alias_fits[i].material) != xgl_alias_fits[i].revision)
+            XGL_FreeAliasFit(i);
+    if (!xgl_alias_fit.value) return;
+    xgl_alias_fit_map = xgl_alias_fit_used;
+    before = xgl_alias_fits_made;
+    start = Sys_FloatTime();
+    budget = XGL_EntitySetting(xgl_entity_triangles.value, 0, 32768);
+    for (i = 1; i < MAX_MODELS && (model = cl.model_precache[i]) != NULL; ++i) {
+        if (model->type != mod_alias) continue;
+        copy = NULL;
+        words = triangles = vertices = material_count = 0;
+        hash = 0;
+        /* What is wanted of the model is copied out of its block, which
+         * servicing sound may move, before any fit is made. */
+        XGL_AudioLock();
+        header = (aliashdr_t *)Mod_Extradata(model);
+        if (header && header->poseverts >= 3 && header->poseverts <= MAXALIASTRIS * 3 &&
+            header->numtris >= 1 && header->numtris <= MAXALIASTRIS && header->numskins > 0) {
+            commands = (const int *)((const byte *)header + header->commands);
+            identity = XGL_AliasIdentity(header);
+            if (identity) {
+                words = identity->words;
+                hash = identity->hash;
+                triangles = header->numtris;
+            } else {
+                /* As the sampled-color cache measures them. */
+                cursor = commands;
+                consumed = 0;
+                while ((count = *cursor++) != 0) {
+                    if (count > header->poseverts - consumed ||
+                        count < -(header->poseverts - consumed)) break;
+                    if (count < 0) count = -count;
+                    if (count < 3) break;
+                    consumed += count; triangles += count - 2;
+                    cursor += count * 2;
+                }
+                if (!count && triangles == header->numtris) {
+                    words = (int)(cursor - commands);
+                    hash = XGL_AliasCommandHash(commands, words);
+                }
+            }
+            if (words > 0) copy = (int *)malloc((size_t)words * sizeof(int));
+            if (copy) memcpy(copy, commands, (size_t)words * sizeof(int));
+            vertices = header->poseverts;
+            skins = header->numskins > MAX_SKINS ? MAX_SKINS : header->numskins;
+            for (j = 0; j < skins; ++j)
+                for (k = 0; k < 4; ++k) {
+                    for (count = 0; count < material_count; ++count)
+                        if (materials[count] == header->gl_texturenum[j][k]) break;
+                    if (count == material_count)
+                        materials[material_count++] = header->gl_texturenum[j][k];
+                }
+        }
+        XGL_AudioUnlock();
+        if (!copy) continue;
+        weapon = !strncmp(model->name, "progs/v_", 8);
+        deepest = XGL_EntitySetting(weapon ? xgl_weapon_subdivide.value :
+                                    xgl_alias_subdivide.value, 0, 2);
+        for (depth = weapon ? deepest : 0; depth <= deepest; ++depth) {
+            if (depth && !weapon && triangles * ((1 << (2 * depth)) - 1) > budget) continue;
+            for (j = 0; j < material_count; ++j) {
+                revision = XGL_TextureRevision(materials[j]);
+                if (revision)
+                    XGL_AliasFitted(copy, vertices, materials[j], revision, depth, hash, words,
+                                    triangles << (2 * depth), NULL);
+            }
+        }
+        free(copy);
+    }
+    xgl_alias_fit_map = ~0U;
+    if (xgl_alias_fits_made != before)
+        Con_Printf("XGL: model colors fitted to skins: %d in %.1f s\n",
+                   xgl_alias_fits_made - before, Sys_FloatTime() - start);
 }
 
 /* The parent and triangle order exactly follows the recursive fallback.
@@ -1403,6 +1635,7 @@ void XGL_EntitiesInit(void)
     XGL_EntitiesShutdown();
     Cvar_RegisterVariable(&xgl_alias_subdivide);
     Cvar_RegisterVariable(&xgl_weapon_subdivide);
+    Cvar_RegisterVariable(&xgl_alias_fit);
     Cvar_RegisterVariable(&xgl_sprite_cells);
     Cvar_RegisterVariable(&xgl_entity_triangles);
     Cvar_RegisterVariable(&xgl_playercolors);
@@ -1498,19 +1731,25 @@ static void XGL_EntityTriangleCached(const xgl_entity_vertex_t *a,
     if (colors == &sampled || draw->building) {
         colors->visible = 0;
         center = -1;
-        /* Opaque alias skins need no coverage sample. Sprites retain their
-         * centroid coverage rule; cached aliases also retain alpha holes. */
-        if (!draw->opaque) {
-            if (!XGL_SampleTextureIndex(material, (a->s + b->s + c->s) / 3,
-                                        (a->t + b->t + c->t) / 3, &center)) return;
-            if (translation) center = translation[center];
-        }
-        for (i = 0; i < 3; ++i) {
-            /* Coverage is decided by the source index, before player
-             * translation: a translated index 255 is still an opaque color. */
-            if (XGL_SampleTextureIndex(material, source[i]->s, source[i]->t, &index))
-                colors->index[i] = translation ? translation[index] : index;
-            else colors->index[i] = center;
+        if (draw->fit && colors != &sampled) {
+            /* The entry being filled has a fit, made of this very list of
+             * triangles: translated already, and of a skin with no holes. */
+            for (i = 0; i < 3; ++i) colors->index[i] = draw->fit[3 * (draw->index - 1) + i];
+        } else {
+            /* Opaque alias skins need no coverage sample. Sprites retain their
+             * centroid coverage rule; cached aliases also retain alpha holes. */
+            if (!draw->opaque) {
+                if (!XGL_SampleTextureIndex(material, (a->s + b->s + c->s) / 3,
+                                            (a->t + b->t + c->t) / 3, &center)) return;
+                if (translation) center = translation[center];
+            }
+            for (i = 0; i < 3; ++i) {
+                /* Coverage is decided by the source index, before player
+                 * translation: a translated index 255 is still an opaque color. */
+                if (XGL_SampleTextureIndex(material, source[i]->s, source[i]->t, &index))
+                    colors->index[i] = translation ? translation[index] : index;
+                else colors->index[i] = center;
+            }
         }
         colors->visible = 1;
     }
@@ -1781,6 +2020,8 @@ static int XGL_ProcessAlias(entity_t *entity, int visible_index, int planned)
     memset(normals.valid, 0, sizeof(normals.valid));
     draw.cache = XGL_AliasColors(header, material, depth, translation);
     draw.building = draw.cache && !draw.cache->ready;
+    /* Made when the map loaded, as a rule; if not, now. */
+    draw.fit = draw.building ? XGL_AliasFitFor(draw.cache, header->poseverts) : NULL;
     draw.opaque = XGL_TextureRevision(material) != 0 && !XGL_TextureHasAlpha(material);
     topology = draw.cache && draw.cache->ready ? XGL_AliasTopology(header, draw.cache, 1) : NULL;
     XGL_ProfileAdd(XGL_PROFILE_ALIAS_CACHE, cache_start);
@@ -2031,7 +2272,7 @@ static void XGL_DrawSprite(entity_t *entity)
     cells = XGL_EntitySetting(xgl_sprite_cells.value, 2, 16);
     /* Reuse the bounded fallback batch while keeping per-triangle cutout
      * sampling. No sampled colors or geometry survive this sprite draw. */
-    draw.cache = NULL; draw.shade = NULL;
+    draw.cache = NULL; draw.shade = NULL; draw.fit = NULL;
     draw.count = draw.index = draw.building = draw.opaque = 0;
     for (y = 0; y < cells; ++y) {
         t0 = (float)y / cells; t1 = (float)(y + 1) / cells;

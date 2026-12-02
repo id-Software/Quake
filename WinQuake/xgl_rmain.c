@@ -172,6 +172,7 @@ void R_NewMap (void)
     r_viewleaf = r_oldviewleaf = NULL;
     R_ClearParticles();
     XGL_WorldNewMap();
+    XGL_AliasNewMap();
 }
 
 qboolean R_CullBox (vec3_t mins, vec3_t maxs)
