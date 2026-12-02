@@ -458,7 +458,11 @@ qboolean XGL_SampleTextureBox(int id, float s, float t, float footprint, byte rg
           t > -1000000000.0f && t < 1000000000.0f)) return false;
     material = &xgl_materials[id-1];
     if (!material->pixels) return false;
+    /* The texel the point lies in: the conversion rounds toward zero, which
+     * below zero is the texel after. */
     x = (int)s; y = (int)t;
+    if (s < x) --x;
+    if (t < y) --y;
     if (!(material->width & (material->width - 1))) x &= material->width - 1;
     else { x %= material->width; if (x < 0) x += material->width; }
     if (!(material->height & (material->height - 1))) y &= material->height - 1;

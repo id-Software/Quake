@@ -177,7 +177,7 @@ static mleaf_t *xgl_pvs_leaf;
 static int xgl_pvs_novis;
 /* The settings the cached meshes were built with. */
 static float xgl_cache_step, xgl_cache_error, xgl_cache_face, xgl_cache_edge, xgl_cache_density;
-static float xgl_cache_shapes, xgl_cache_worth, xgl_cache_pieces, xgl_cache_shade;
+static float xgl_cache_shapes, xgl_cache_worth, xgl_cache_pieces, xgl_cache_shade, xgl_cache_grain;
 /* The wall cut along shapes whose turn it is to be made coarser, and the
  * frame its turn began in. */
 static int xgl_coarsen_frame = -1;
@@ -215,7 +215,7 @@ static struct {
 cvar_t xgl_subdivide = {"xgl_subdivide", "128", false, false, 0, NULL};
 cvar_t xgl_detailtris = {"xgl_detailtris", "3072", false, false, 0, NULL};
 cvar_t xgl_detaildistance = {"xgl_detaildistance", "512", false, false, 0, NULL};
-cvar_t xgl_detailbuild = {"xgl_detailbuild", "128", false, false, 0, NULL};
+cvar_t xgl_detailbuild = {"xgl_detailbuild", "192", false, false, 0, NULL};
 cvar_t xgl_detailerror = {"xgl_detailerror", "16", false, false, 0, NULL};
 cvar_t xgl_detailface = {"xgl_detailface", "192", false, false, 0, NULL};
 cvar_t xgl_detailedge = {"xgl_detailedge", "16", false, false, 0, NULL};
@@ -232,6 +232,9 @@ cvar_t xgl_shapereach = {"xgl_shapereach", "1.25", false, false, 0, NULL};
 /* Whether a piece's color runs across it as its part of the texture does,
  * or, at 0, each piece is of one color. */
 cvar_t xgl_shapeshade = {"xgl_shapeshade", "1", false, false, 0, NULL};
+/* Above zero, textures with grain are also judged with their grain left
+ * out: see XGL_ShapesJudge. */
+cvar_t xgl_shapegrain = {"xgl_shapegrain", ".6", false, false, 0, NULL};
 
 void XGL_SurfaceLightSamples(msurface_t *, const float *, byte[MAXLIGHTMAPS]);
 void XGL_LightSamplesAt(msurface_t *, float, float, byte[MAXLIGHTMAPS]);
@@ -1505,6 +1508,20 @@ static void XGL_CoarsenTaken (const xgl_surface_cache_t *cache)
     xgl_coarsen_frame = r_framecount;
 }
 
+/* A face of a wall that is cut along shapes is to be drawn the ordinary way,
+ * its wall being too far off for any cut: the mesh it was cut into gives way,
+ * and the ordinary finer mesh may be built in its place. */
+static void XGL_ShapeGivesWay (xgl_surface_cache_t *cache)
+{
+    if (cache->shape_step <= 0) return;
+    if (cache->detail.vertices) {
+        if (cache->detail.queued_frame == r_framecount) XGL_Flush();
+        XGL_FreeSurfaceMesh(&cache->detail);
+    }
+    cache->shape_step = 0;
+    cache->detail_attempted = cache->detail_retry = cache->detail_limit = 0;
+}
+
 /* Build a face's detailed mesh if this frame's build allowance permits.
  * A capped or memory-starved build is simply tried again in a later frame;
  * the face draws its coarse mesh meanwhile. A face that has nothing to show
@@ -2296,7 +2313,8 @@ static int XGL_BuildSettingsChanged (void)
            xgl_cache_shapes != xgl_shapes.value ||
            xgl_cache_worth != xgl_shapeworth.value ||
            xgl_cache_pieces != xgl_shapedensity.value ||
-           xgl_cache_shade != xgl_shapeshade.value;
+           xgl_cache_shade != xgl_shapeshade.value ||
+           xgl_cache_grain != xgl_shapegrain.value;
 }
 
 /* Which faces make up each wall: those in one plane, facing one way, with
@@ -2397,6 +2415,10 @@ static void XGL_WorldSetup (void)
     xgl_cache_worth = xgl_shapeworth.value;
     xgl_cache_pieces = xgl_shapedensity.value;
     xgl_cache_shade = xgl_shapeshade.value;
+    xgl_cache_grain = xgl_shapegrain.value;
+    /* Which textures have shapes depends on how those with grain are
+     * judged: if that has changed they are all examined again, below. */
+    XGL_ShapesJudge(xgl_shapegrain.value);
     /* The steps of detail worked out for the old settings no longer hold. */
     ++xgl_shape_key;
     if (!xgl_cached_world || xgl_cached_world->numsurfaces <= 0) return;
@@ -2484,8 +2506,11 @@ static int XGL_WallStep (int index, xgl_shape_tree_t *tree)
  *
  * A face of a texture with shapes asks for the step its wall is cut at, and
  * with it is a candidate however small, ranked by nearness alone. Of a wall
- * left plain it is no candidate: its plain mesh shows all it can be given,
- * and a cut mesh it may still have from before waits in the cache. */
+ * too far off for any cut it is a candidate as a face of any other wall is,
+ * for the ordinary finer mesh, within the ordinary range; what it was cut
+ * into gives way to that. Out in the ring that only walls cut along shapes
+ * have, it is no candidate: its plain mesh serves, and a cut mesh it may
+ * still have from before waits in the cache. */
 static int XGL_ConsiderDetail (int index, int shown)
 {
     xgl_surface_cache_t *cache;
@@ -2534,12 +2559,17 @@ static int XGL_ConsiderDetail (int index, int shown)
     tree = XGL_SurfaceShapes(surface);
     cache->shape_need = (short)(tree ? XGL_WallStep(index, tree) : -1);
     cache->bucket = bucket;
-    if (cache->shape_need >= 0) {
-        if (!cache->shape_need) return 0;
+    if (cache->shape_need > 0) {
         cache->bucket += XGL_DetailBucket(XGL_SHAPE_RANK_AREA / (distance + 64));
         return 1;
     }
+    if (!cache->shape_need) {
+        /* Too far off for any cut. Out in the ring it is left as it is. */
+        range = xgl_detaildistance.value + cache->radius;
+        if (distance >= range * range) return 0;
+    }
     if (cache->detail_want < XGL_DETAIL_WANT_MIN) return 0;
+    if (!cache->shape_need) XGL_ShapeGivesWay(cache);
     cache->bucket += XGL_DetailBucket(cache->area / (distance + 64));
     return 1;
 }
@@ -2585,6 +2615,13 @@ static void XGL_SortDetail (int first, int count)
  * must not then be found plain: after the faces in view, they are built
  * as far as the same allowance would reach if they were drawn too, with
  * whatever this frame's building has left, and their meshes kept. */
+/* What a candidate's finer mesh is built as: cut at its wall's step, or the
+ * ordinary way, as a wall with no shapes or one too far off to be cut is. */
+static int XGL_BuildStep (const xgl_surface_cache_t *cache)
+{
+    return cache->shape_need > 0 ? cache->shape_need : -1;
+}
+
 static void XGL_SelectWorldDetail(void)
 {
     xgl_surface_cache_t *cache;
@@ -2624,7 +2661,7 @@ static void XGL_SelectWorldDetail(void)
         allowance = cache->shape_need > 0 ? most : xgl_detailtris.value;
         if (xgl_detail_used >= allowance) continue;
         XGL_TryBuildDetail(cl.worldmodel, cl.worldmodel->surfaces + index, cache,
-                           cache->detail_want, cache->shape_need);
+                           cache->detail_want, XGL_BuildStep(cache));
         if (cache->detail.vertices &&
             xgl_detail_used + cache->detail.count / 3 <= allowance) {
             cache->detail_frame = cache->detail_used = r_framecount;
@@ -2640,7 +2677,7 @@ static void XGL_SelectWorldDetail(void)
         allowance = cache->shape_need > 0 ? most : xgl_detailtris.value;
         if (planned >= allowance) continue;
         XGL_TryBuildDetail(cl.worldmodel, cl.worldmodel->surfaces + index, cache,
-                           cache->detail_want, cache->shape_need);
+                           cache->detail_want, XGL_BuildStep(cache));
         if (cache->detail.vertices && planned + cache->detail.count / 3 <= allowance) {
             /* Kept as if it had been drawn, but not drawn. */
             cache->detail_used = r_framecount;
@@ -2772,7 +2809,21 @@ static void XGL_DrawSurface (model_t *model, msurface_t *surface, entity_t *enti
                     allowance *= XGL_BOX_TRIANGLES;
                     used = &xgl_box_used;
                 } else if (step > 0) allowance *= XGL_SHAPE_OVER;
-                else if (!step || cache->detail_want < XGL_DETAIL_WANT_MIN) detail = 0;
+                else if (cache->detail_want < XGL_DETAIL_WANT_MIN ||
+                         (!step && (kind == XGL_SHAPED_BOXES ||
+                                    distance >= xgl_detaildistance.value * xgl_detaildistance.value)))
+                    /* Too small for a finer mesh; or too far off for any
+                     * cut and out in the ring; or a box too far off for any
+                     * cut, whose meshes are those of every box of its
+                     * model, each at its own distance: if one gave way to
+                     * another they would be built over in every frame. */
+                    detail = 0;
+                else if (!step) {
+                    /* A door or a platform too far off for any cut, and
+                     * within the ordinary range: the ordinary finer mesh. */
+                    XGL_ShapeGivesWay(cache);
+                    step = -1;
+                }
             }
             if (detail && *used < allowance)
                 XGL_TryBuildDetail(model, surface, cache, cache->detail_want, step);

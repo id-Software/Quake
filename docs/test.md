@@ -8,7 +8,10 @@ The texture tests compare every level of the reduced images with its
 definition, for sizes that are halved evenly and for ones that are not, and
 follow materials from one map to the next: kept when asked for again,
 replaced when their texels differ, released when not, or early when their
-memory or their place is needed.
+memory or their place is needed. A box of texels about a point whose
+coordinates are below zero must be the box about that point, to the texel,
+at whole and fractional coordinates and for sizes that are not powers of
+two.
 The SMP tests use a real POSIX worker with controlled CPU counts and startup
 failures to check mode selection, queuing, reclaiming of unstarted jobs,
 draining, and shutdown. The world and entity tests also cover drawing order
@@ -29,7 +32,13 @@ of its ends', that nothing is kept for a pose, that a model's normals are
 not bent by its scale, that of a face made once for each side only the
 side facing the viewer is drawn, and that the weapon in hand is divided as
 its own setting says, whatever the other models' setting and allowance,
-and takes nothing from that allowance.
+and takes nothing from that allowance. They share that allowance out among
+four models and require the nearest to have it first whatever their order
+in the list, from wherever the viewer stands and reckoned in all three
+directions; a model too large for what is left to be passed over for a
+farther one that fits; models equally far to keep their order; and every
+model that had some to keep it until another is half as near again, from
+the serial path and with a worker.
 The fit tests give `xgl_aliasfit.c` made-up skins. A plain skin comes out
 plain, and a speck under a corner does not color it. A band of light
 between corners is fitted to within 2% of the least misfit there could be,
@@ -66,7 +75,15 @@ part's color runs across it is compared, for every part of every division
 made, with the plane nearest its texels found the long way, in each of red,
 green and blue; a part of eleven texels must have no run and one of twelve
 must; and tilted cuts that pass through the middles of texels must count
-every texel on the side it is judged to be. A round lamp must have its four corners cut off at 45
+every texel on the side it is judged to be. The grain of a texture is
+compared with the plain reckoning, texel by texel, for sizes from one texel
+to the largest examined. Slabs under grain must have no shapes with the
+grain counted and have them with it left out, blotched ones only at a
+higher setting, and grain alone at none; the judgement is tried at the
+values that just pass and just fail; and a division that ends before the
+verdict is looked for, and one taken to its end on the strength of it, must
+each go by the judgement asked for. A texture of more blocks than a repeat
+may have pieces must have 96. A round lamp must have its four corners cut off at 45
 degrees, and a square lamp, a vein across grain and a lamp too dim to be
 sure of must have none. They cut faces along the result and check that the pieces
 cover the face exactly, have the texture's colors, and share every corner
@@ -82,8 +99,14 @@ reaches that face or not, so that turning toward it builds that face and
 changes no other; a face with no cut mesh built before any other; a cut
 wall, and a box drawn as an entity, kept cut a margin beyond where it would
 first be cut, and beyond the range of detail, then plain at once with its
-cut mesh kept for when it is wanted again; and load a map again to see
-that nothing is examined twice. They try the three settings that make more
+cut mesh kept for when it is wanted again; a wall or a door too far off
+for any cut given the ordinary finer mesh within the ordinary range, with
+what it was cut into gone, and left as it is in the ring beyond, when too
+small for one, and when it is a box that shares its meshes with a nearer
+box; two such walls with building limited to a mesh a frame; a picture of
+96 tiles drawn as 96 pieces; the setting for grain, which has textures
+examined again when it changes and at no other time; and load a map again
+to see that nothing is examined twice. They try the three settings that make more
 of such walls, each against a wall, a door and a box, at the ends of its
 range and just inside and outside the distances it sets, and with a faint
 texture whose cuts are not worth making from far off; the boxes' own

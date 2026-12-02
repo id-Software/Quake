@@ -534,6 +534,263 @@ static void test_shades(void)
     XGL_ShapesClear();
 }
 
+/* Textures with grain. Slabs of two tones, 32 texels by 16, each course set
+ * half a slab along from the one above, under grain that swamps them: of 24
+ * levels between the tones, and up to 40 either way of grain. Then the same
+ * with less grain and each slab lighter toward its middle, which no piece
+ * of one color or one slope follows. */
+static int grain(int x, int y, int most)
+{
+    unsigned int n = (unsigned int)x * 73856093u ^ (unsigned int)y * 19349663u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return (int)((n >> 8) % 1000) * (2 * most + 1) / 1000 - most;
+}
+static int slabs(int x, int y)
+{
+    int course = y / 16, slab = (x + (course & 1) * 16) / 32;
+    return ((course + slab) & 1 ? 162 : 138) + grain(x, y, 40);
+}
+static int slabs_blotched(int x, int y)
+{
+    int course = y / 16, slab = (x + (course & 1) * 16) / 32;
+    int lx = (x + (course & 1) * 16) % 32 - 16, ly = y % 16 - 8;
+    return ((course + slab) & 1 ? 162 : 138) + 28 - 28 * (lx * lx + 4 * ly * ly) / 256 + grain(x, y, 30);
+}
+
+/* Four stripes of two tones, 22 levels apart, under grain of 20 levels
+ * either way, texel by texel like a chessboard. No cut tells anything of
+ * such grain, so the division ends at the stripes, before it has as many
+ * pieces as the verdict otherwise waits for. */
+static int stripes_checked(int x, int y)
+{
+    return 128 + ((x / 16) & 1 ? 11 : -11) + ((x + y) & 1 ? 20 : -20);
+}
+/* The same under heavier grain, with a small plate in each stripe, 40
+ * levels off it: more pieces than the verdict looks at. */
+static int plates_checked(int x, int y)
+{
+    int stripe = x / 16, lx = x % 16, ly = (y + 16 * stripe) % 64;
+    int tone = 128 + (stripe & 1 ? 11 : -11);
+    if (lx >= 6 && lx < 10 && ly >= 8 && ly < 16) tone += stripe & 1 ? -40 : 40;
+    return tone + ((x + y) & 1 ? 26 : -26);
+}
+
+/* How a texture with grain is judged. As things stand a texture has shapes
+ * if its pieces leave under 85% of the error a smooth mesh leaves; grain
+ * counts against both alike, and under enough of it nothing passes. Asked
+ * to, the examination takes the grain out of both and passes a texture
+ * whose pieces then leave under the share asked. */
+/* The grain of the texture in hand, reckoned plainly: every texel against
+ * the mean of the nine about it, wrapped, in each color. */
+static double grain_plainly(void)
+{
+    double total = 0, mean, difference;
+    int x, y, dx, dy, c, w = xgl_shape.width, h = xgl_shape.height;
+    for (y = 0; y < h; ++y)
+        for (x = 0; x < w; ++x)
+            for (c = 0; c < 3; ++c) {
+                mean = 0;
+                for (dy = -1; dy <= 1; ++dy)
+                    for (dx = -1; dx <= 1; ++dx)
+                        mean += xgl_shape.texel[((y + dy + h) % h) * w + (x + dx + w) % w][c];
+                difference = xgl_shape.texel[y * w + x][c] - mean / 9;
+                total += difference * difference;
+            }
+    return total / (3.0 * w * h) * (9.0 / 8.0);
+}
+
+static void test_grain(void)
+{
+    static unsigned int flat_texels[16 * 12][4];
+    xgl_shape_tree_t *tree;
+    xgl_shape_node_t *before;
+    texture_t *grainy, *blotched, *plain, *noisy;
+    int i, x, y, count, calls, examined, shaped, light, dark;
+    XGL_ShapesClear();
+    XGL_ShapesJudge(0);
+    grainy = make(0, 64, 64, slabs);
+    blotched = make(1, 64, 64, slabs_blotched);
+    plain = make(2, 64, 64, panel);
+    noisy = make(3, 64, 64, noise);
+    /* As things stand: only the panel. Its division is kept for later. */
+    assert(!XGL_TextureShapes(grainy) && !XGL_TextureShapes(blotched) && !XGL_TextureShapes(noisy));
+    tree = XGL_TextureShapes(plain);
+    assert(tree);
+    count = tree->count;
+    before = (xgl_shape_node_t *)malloc((size_t)count * sizeof(*before));
+    assert(before);
+    memcpy(before, tree->nodes, (size_t)count * sizeof(*before));
+    /* Judged with the grain out, at six tenths: what was known is forgotten,
+     * and the slabs have shapes. Nine texels in ten are in a piece of their
+     * slab's tone, to within ten levels; under the grain the pieces do not
+     * all follow the slabs exactly. */
+    XGL_ShapesJudge(.6f);
+    XGL_ShapesCount(&examined, &shaped);
+    assert(examined == 0 && shaped == 0);
+    tree = XGL_TextureShapes(grainy);
+    assert(tree);
+    check_tree(tree);
+    light = dark = 0;
+    for (y = 0; y < 64; ++y)
+        for (x = 0; x < 64; ++x) {
+            i = tree->colors[3 * node_at(tree, x, y)];
+            if (slabs(x, y) - grain(x, y, 40) == 162) light += abs(i - 162) <= 10;
+            else dark += abs(i - 138) <= 10;
+        }
+    assert(light > 2048 * 8 / 10 && dark > 2048 * 8 / 10 && light + dark > 4096 * 85 / 100);
+    /* The blotched slabs' pieces leave more than that share, and grain
+     * alone has nothing but grain. */
+    assert(!XGL_TextureShapes(blotched) && !XGL_TextureShapes(noisy));
+    /* A texture that had shapes has them still, and the same ones. */
+    tree = XGL_TextureShapes(plain);
+    assert(tree && tree->count == count);
+    for (i = 0; i < count; ++i) {
+        assert(tree->nodes[i].a == before[i].a && tree->nodes[i].b == before[i].b && tree->nodes[i].d == before[i].d);
+        assert(tree->nodes[i].child[0] == before[i].child[0] && tree->nodes[i].gain == before[i].gain);
+    }
+    /* Asked the same again, nothing is forgotten. */
+    calls = texel_calls;
+    XGL_ShapesJudge(.6f);
+    assert(XGL_TextureShapes(plain) == tree && texel_calls == calls);
+    /* At more, the blotched slabs pass as well. */
+    XGL_ShapesJudge(.85f);
+    assert(XGL_TextureShapes(grainy) && XGL_TextureShapes(blotched) && !XGL_TextureShapes(noisy));
+    /* The most that can be asked is .95: asked more, it is that, and grain
+     * alone still has no shapes. */
+    XGL_ShapesJudge(7);
+    assert(xgl_shape_grain == .95f);
+    assert(!XGL_TextureShapes(noisy));
+    tree = XGL_TextureShapes(grainy);
+    calls = texel_calls;
+    XGL_ShapesJudge(.95f);
+    assert(XGL_TextureShapes(grainy) == tree && texel_calls == calls);
+    /* Less than nothing is nothing: back to how things stand. */
+    XGL_ShapesJudge(-3);
+    assert(!XGL_TextureShapes(grainy) && !XGL_TextureShapes(blotched) && XGL_TextureShapes(plain));
+    calls = texel_calls;
+    XGL_ShapesJudge(0);
+    assert(XGL_TextureShapes(plain) && texel_calls == calls);
+    free(before);
+    XGL_ShapesClear();
+
+    /* A division that ends before the verdict is looked for has it at its
+     * end, and by the same judgement: the stripes are four pieces, each of
+     * its stripe's tone, and with the piece the border of the repeat makes
+     * nine nodes. As things stand their pieces leave 88% of what a smooth
+     * mesh does. */
+    XGL_ShapesJudge(0);
+    assert(!XGL_TextureShapes(make(0, 64, 64, stripes_checked)));
+    assert(!XGL_TextureShapes(make(1, 64, 64, plates_checked)));
+    XGL_ShapesJudge(.6f);
+    tree = XGL_TextureShapes(make(0, 64, 64, stripes_checked));
+    assert(tree && tree->count == 9);
+    check_tree(tree);
+    for (x = 0; x < 64; ++x)
+        assert(near_value(tree->colors[3 * node_at(tree, x, 20)], 128 + ((x / 16) & 1 ? 11 : -11)));
+    /* The plated stripes do not pass at that, and do at three quarters.
+     * Their pieces leave 93% as things stand, which is more than the 90%
+     * that tilted cuts are tried on and the division taken to its end: that
+     * too goes by the judgement asked for. Taken to its end, every plate is
+     * a piece of its own, in its own tone: 20 pieces, where the verdict
+     * looked at ten. */
+    assert(!XGL_TextureShapes(make(1, 64, 64, plates_checked)));
+    XGL_ShapesJudge(.75f);
+    tree = XGL_TextureShapes(make(1, 64, 64, plates_checked));
+    assert(tree && tree->count == 39);
+    check_tree(tree);
+    for (i = 0; i < 4; ++i) {
+        /* A texel of the plate: it lies from 6 to 9 across its stripe and
+         * for eight texels down. */
+        x = 16 * i + 8; y = (12 + 48 * i) % 64;
+        assert(plates_checked(x, y) - ((x + y) & 1 ? 26 : -26) == 128 + (i & 1 ? 11 - 40 : 40 - 11));
+        assert(near_value(tree->colors[3 * node_at(tree, x, y)], 128 + (i & 1 ? 11 - 40 : 40 - 11)));
+        assert(near_value(tree->colors[3 * node_at(tree, x, (y + 32) % 64)], 128 + (i & 1 ? 11 : -11)));
+        assert(node_at(tree, x - 2, y - 4) == node_at(tree, x, y) && node_at(tree, x + 1, y + 3) == node_at(tree, x, y));
+        assert(node_at(tree, x - 3, y) != node_at(tree, x, y) && node_at(tree, x + 2, y) != node_at(tree, x, y));
+        assert(node_at(tree, x, y - 5) != node_at(tree, x, y) && node_at(tree, x, y + 4) != node_at(tree, x, y));
+    }
+    XGL_ShapesJudge(0);
+    XGL_ShapesClear();
+
+    /* The grain itself, on texels set down by hand: 16 by 12. A flat
+     * texture has none. */
+    xgl_shape.texel = flat_texels; xgl_shape.width = 16; xgl_shape.height = 12;
+    for (i = 0; i < 16 * 12; ++i) flat_texels[i][0] = flat_texels[i][1] = flat_texels[i][2] = 100;
+    assert(XGL_ShapeGrain() == 0);
+    /* One texel 90 levels up, in red: it is that far from the mean of its
+     * nine less a ninth, and each of the eight about it a ninth of it the
+     * other way; scaled up by nine eighths that is the texel's own square,
+     * over all the texels and the three colors. Wherever it lies: the
+     * texture repeats, and the nine about a corner are across the edges. */
+    for (i = 0; i < 4; ++i) {
+        static const int at[4] = {5 * 16 + 7, 0, 15, 11 * 16 + 15};
+        flat_texels[at[i]][0] = 190;
+        assert(fabs(XGL_ShapeGrain() - 90.0 * 90.0 / (16 * 12 * 3)) < 1e-9);
+        flat_texels[at[i]][0] = 100;
+    }
+    /* Texels 30 up and 30 down by turns, like a chessboard, in all three
+     * colors: each has four of its own kind about it and four of the other,
+     * and is eight ninths of 30 from the mean of the nine. */
+    for (y = 0; y < 12; ++y)
+        for (x = 0; x < 16; ++x)
+            flat_texels[y * 16 + x][0] = flat_texels[y * 16 + x][1] = flat_texels[y * 16 + x][2] =
+                (unsigned int)((x + y) & 1 ? 130 : 70);
+    assert(fabs(XGL_ShapeGrain() - 30.0 * 30.0 * 8 / 9) < 1e-9);
+    /* And against the plain reckoning, texel by texel, on texels at random:
+     * sizes down to a single texel, where the nine about a texel are that
+     * one texel over again, and up to the largest examined, with the
+     * extremes of color in it. */
+    {
+        static unsigned int random_texels[XGL_SHAPE_SIDE * XGL_SHAPE_SIDE][4];
+        static const int sizes[][2] = {{1, 1}, {1, 7}, {7, 1}, {2, 2}, {2, 5}, {3, 3}, {5, 2}, {16, 12},
+                                       {64, 1}, {33, 47}, {XGL_SHAPE_SIDE, 3}, {XGL_SHAPE_SIDE, XGL_SHAPE_SIDE}};
+        unsigned int seed = 12345u;
+        double plain_grain;
+        int size, kind;
+        xgl_shape.texel = random_texels;
+        for (size = 0; size < (int)(sizeof(sizes) / sizeof(sizes[0])); ++size)
+            for (kind = 0; kind < 3; ++kind) {
+                xgl_shape.width = sizes[size][0]; xgl_shape.height = sizes[size][1];
+                for (i = 0; i < xgl_shape.width * xgl_shape.height; ++i)
+                    for (x = 0; x < 3; ++x) {
+                        seed = seed * 1664525u + 1013904223u;
+                        /* Any color; black and white only; nearly flat. */
+                        random_texels[i][x] = kind == 0 ? seed >> 24 : kind == 1 ? (seed >> 31) * 255 : 200 + (seed >> 30);
+                    }
+                plain_grain = grain_plainly();
+                assert(fabs(XGL_ShapeGrain() - plain_grain) <= 1e-9 * (1 + plain_grain));
+                if (xgl_shape.width == 1 && xgl_shape.height == 1) assert(plain_grain == 0);
+                else if (kind == 1 && xgl_shape.width * xgl_shape.height > 16) assert(plain_grain > 1000);
+            }
+    }
+    xgl_shape.texel = NULL;
+
+    /* The judgement, with a grain of ten levels: a hundred, squared. */
+    xgl_shape_grain = .6f; xgl_shape.grain = 100;
+    /* Under 85% as things stand: passed whatever the grain. */
+    assert(XGL_ShapeBetter(8, 10, XGL_SHAPE_BETTER));
+    /* A smooth mesh at 12 leaves 44 besides the grain; six tenths of that
+     * error is 15.84 of it squared. Pieces at 10.5 leave 10.25 and pass; at
+     * 10.9 they leave 18.81 and do not. */
+    assert(!(10.5 < 12 * XGL_SHAPE_BETTER));
+    assert(XGL_ShapeBetter(10.5, 12, XGL_SHAPE_BETTER));
+    assert(!XGL_ShapeBetter(10.9, 12, XGL_SHAPE_BETTER));
+    /* Tilted cuts are tried on as much more hope as before: five hundredths
+     * of the share. Pieces at 10.85 leave 17.72, under .65 squared of 44. */
+    assert(!XGL_ShapeBetter(10.85, 12, XGL_SHAPE_BETTER) && XGL_ShapeBetter(10.85, 12, XGL_SHAPE_HOPE));
+    assert(!XGL_ShapeBetter(10.9, 12, XGL_SHAPE_HOPE));
+    /* Pieces that leave less than the grain leave nothing besides it. */
+    assert(XGL_ShapeBetter(9.9, 11, XGL_SHAPE_BETTER));
+    /* A smooth mesh that leaves under two levels besides the grain: there is
+     * nothing to tell by, however little the pieces leave. */
+    assert(!XGL_ShapeBetter(9.99, 10.19, XGL_SHAPE_BETTER));
+    assert(XGL_ShapeBetter(9.99, 10.2, XGL_SHAPE_BETTER));
+    /* Not asked, only as things stand. */
+    xgl_shape_grain = 0;
+    assert(!XGL_ShapeBetter(10.5, 12, XGL_SHAPE_BETTER) && XGL_ShapeBetter(8, 10, XGL_SHAPE_BETTER));
+    xgl_shape.grain = 0;
+}
+
 /* A sign 32 texels square: two bright bars on a dark ground, a faint block
  * between them and a thin strip under them. Then the same picture drawn
  * twice the size. */
@@ -1083,6 +1340,9 @@ static void test_corner_cuts(void)
     assert(tree);
     check_tree(tree);
     assert(!corner_cuts_falling(tree) && corner_cuts(tree) <= 1);
+    /* The blocks are more than a repeat may have pieces: it has the 96 it
+     * may. */
+    assert(tree->count == 2 * 96 - 1);
     /* Too faint an edge to be sure of. */
     tree = XGL_TextureShapes(make(3, 64, 64, lamp_dim));
     assert(tree);
@@ -1372,6 +1632,7 @@ int main(void)
     test_bands_origin_and_slopes();
     test_animated_frames();
     test_shades();
+    test_grain();
     test_small_textures();
     test_steps_keep_matched_pieces();
     test_matched_parts();

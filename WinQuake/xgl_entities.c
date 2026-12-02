@@ -229,13 +229,18 @@ typedef struct {
 
 static xgl_alias_frame_t *xgl_alias_frame;
 
-/* One detail decision per visible entity, made in visible-list order so the
- * shared triangle allowance is spent identically whatever the drawing order
- * and whether or not a worker prepares the models. Negative: not drawn. */
+/* One detail decision per visible entity, made for all of them before any
+ * is prepared or drawn, so the shared triangle allowance is spent
+ * identically whatever the drawing order and whether or not a worker
+ * prepares the models. Negative: not drawn. */
 #define XGL_ALIAS_UNPLANNED (-2)
 #define XGL_ALIAS_FLAME 4
 static signed char xgl_alias_plan[MAX_VISEDICTS];
 static int xgl_alias_planned;
+/* The models that were given some of the allowance when last it was shared
+ * out: see XGL_PlanAliasEntities. Compared, never looked into. */
+static entity_t *xgl_alias_divided[MAX_VISEDICTS];
+static int xgl_alias_divided_count;
 
 static void XGL_RunAliasJob(void *argument);
 static void XGL_JoinAliasJobs(void);
@@ -331,6 +336,7 @@ void XGL_EntitiesShutdown(void)
     for (i = 0; i < XGL_ALIAS_TOPOLOGY_SLOTS; ++i)
         XGL_FreeAliasTopology(&xgl_alias_topologies[i]);
     xgl_alias_topology_used = 0;
+    xgl_alias_divided_count = 0;
     XGL_FreeAliasFits();
 }
 
@@ -2105,13 +2111,27 @@ static void XGL_DrawAlias(entity_t *entity)
     XGL_ProcessAlias(entity, -1, XGL_ALIAS_UNPLANNED);
 }
 
-/* Decide every visible model's subdivision before any is prepared or drawn. */
+/* Decide every visible model's subdivision before any is prepared or drawn.
+ * The allowance for it goes to the nearest models first, whatever their
+ * order in the list: one a model takes is one a farther model may not have,
+ * and in list order it was chance which of two alike was the finer. Models
+ * equally far keep their order.
+ *
+ * Two models about as far off would change places as the viewer moved, and
+ * each change shows on both. One that was divided in the frame before
+ * therefore counts as half as far again nearer than it is: it gives way
+ * only to one that is clearly nearer. */
+#define XGL_ALIAS_KEEP 1.5f
 static void XGL_PlanAliasEntities(void)
 {
+    static short order[MAX_VISEDICTS], triangles[MAX_VISEDICTS];
+    static float distance[MAX_VISEDICTS];
     entity_t *entity;
     aliashdr_t *header;
-    int i, base;
+    vec3_t delta;
+    int i, j, base, count, depth;
     xgl_entity_extra_used = 0;
+    count = 0;
     for (i = 0; i < cl_numvisedicts; ++i) {
         xgl_alias_plan[i] = -1;
         entity = cl_visedicts[i];
@@ -2124,8 +2144,21 @@ static void XGL_PlanAliasEntities(void)
                header->numskins > 0 ? header->numtris : -1;
         XGL_AudioUnlock();
         if (base < 0) continue;
-        xgl_alias_plan[i] = (signed char)(XGL_AliasDepth(entity, base) |
-            (XGL_AliasIsFlame(entity->model) ? XGL_ALIAS_FLAME : 0));
+        VectorSubtract(entity->origin, r_origin, delta);
+        distance[i] = DotProduct(delta, delta);
+        for (j = 0; j < xgl_alias_divided_count && xgl_alias_divided[j] != entity; ++j) {}
+        if (j < xgl_alias_divided_count) distance[i] *= 1 / (XGL_ALIAS_KEEP * XGL_ALIAS_KEEP);
+        triangles[i] = (short)(base < 32767 ? base : 32767);
+        for (j = count++; j > 0 && distance[order[j - 1]] > distance[i]; --j) order[j] = order[j - 1];
+        order[j] = (short)i;
+    }
+    xgl_alias_divided_count = 0;
+    for (j = 0; j < count; ++j) {
+        i = order[j];
+        entity = cl_visedicts[i];
+        depth = XGL_AliasDepth(entity, triangles[i]);
+        if (depth > 0) xgl_alias_divided[xgl_alias_divided_count++] = entity;
+        xgl_alias_plan[i] = (signed char)(depth | (XGL_AliasIsFlame(entity->model) ? XGL_ALIAS_FLAME : 0));
     }
     xgl_alias_planned = 1;
 }

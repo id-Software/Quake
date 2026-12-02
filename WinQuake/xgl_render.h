@@ -143,7 +143,7 @@ const byte *XGL_TextureTexels(int id, int *width, int *height);
  * repeat of the texture, and every node that is not a leaf has one straight
  * cut and a child either side of it. Nodes are in the order their cuts were
  * found, most telling first, so the first n - 1 cuts give n pieces. */
-#define XGL_SHAPE_PIECES 48
+#define XGL_SHAPE_PIECES 96
 #define XGL_SHAPE_AXIS 3      /* flags & this: 0 a cut at s = d, 1 at t = d, 2 tilted */
 #define XGL_SHAPE_PAIRED 4    /* this cut and child[1]'s take out a thin band: both or neither */
 #define XGL_SHAPE_SECOND 8    /* the other cut of such a pair */
@@ -219,6 +219,13 @@ const byte *XGL_ShapeColors(const xgl_shape_tree_t *tree, texture_t *texture);
 const xgl_shape_shade_t *XGL_ShapeShades(const xgl_shape_tree_t *tree, texture_t *texture);
 /* Forget every division. */
 void XGL_ShapesClear(void);
+/* How textures with grain are judged from now on: `grain` above zero is the
+ * share of a smooth mesh's error that the pieces of such a texture may
+ * leave, the grain left out of both, for it to have shapes; at zero, and
+ * to begin with, no texture is judged that way. Kept to .95 at most. When
+ * it changes, every division is forgotten: which textures have shapes was
+ * settled under the other judgement. */
+void XGL_ShapesJudge(float grain);
 /* A new map's textures are loaded: forget the divisions of those that have
  * gone or changed, and keep the rest. */
 void XGL_ShapesSweep(void);

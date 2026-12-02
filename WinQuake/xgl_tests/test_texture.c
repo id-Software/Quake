@@ -194,6 +194,40 @@ static void test_box_samples(void)
     assert(XGL_SampleTextureBox(wide, 6, 4, 4, rgb));
     for (c = 0; c < 3; ++c)
         assert(rgb[c] == (xgl_palette[30 * 3 + c] + xgl_palette[90 * 3 + c] + 1) / 2);
+    /* Between whole texels below zero, a point is in the texel before it,
+     * as above zero: half a texel before the seam is the last texel of the
+     * repeat before, not the first of this one. */
+    assert(XGL_SampleTextureBox(id, -.5f, 3, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[200 * 3 + c]);
+    assert(XGL_SampleTextureBox(id, -8.5f, 3, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[10 * 3 + c]);
+    assert(XGL_SampleTextureBox(id, -8, 3, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[200 * 3 + c]);
+    assert(XGL_SampleTextureBox(wide, -.25f, 2, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[90 * 3 + c]);
+    assert(XGL_SampleTextureBox(wide, -6.75f, -.5f, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[30 * 3 + c]);
+    /* And down the texture: rows 0 to 3 dark, 4 to 7 light. */
+    for (y = 0; y < 8; ++y)
+        for (x = 0; x < 12; ++x) odd[y * 12 + x] = (byte)(y < 4 ? 30 : 90);
+    wide = XGL_LoadTexture("box-rows", 12, 8, odd, false, false);
+    assert(XGL_SampleTextureBox(wide, 3, -.5f, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[90 * 3 + c]);
+    assert(XGL_SampleTextureBox(wide, -3.5f, -4.5f, 2, rgb));
+    for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[30 * 3 + c]);
+    /* Everywhere, and for boxes of every size, a point and the same point
+     * some whole repeats on are the same sample. */
+    for (y = 0; y < 16; ++y)
+        for (x = 0; x < 16; ++x) pixels[y * 16 + x] = (byte)((x * 7 + y * 13) & 255);
+    id = XGL_LoadTexture("box", 16, 16, pixels, false, false);
+    for (y = -70; y < 70; y += 3)
+        for (x = -70; x < 70; x += 3)
+            for (c = 1; c <= 16; c *= 2) {
+                byte there[3];
+                assert(XGL_SampleTextureBox(id, x * .25f, y * .25f, (float)c, rgb));
+                assert(XGL_SampleTextureBox(id, x * .25f + 64, y * .25f + 32, (float)c, there));
+                assert(!memcmp(rgb, there, 3));
+            }
     XGL_TextureShutdown();
 }
 

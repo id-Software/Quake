@@ -31,11 +31,12 @@ What each tier sets:
 | `xgl_detaildensity` | 30 | 60 | 160 | 320 | 640 |
 | `xgl_detailtris` | 256 | 512 | 3072 | 12288 | 32768 |
 | `xgl_detaildistance` | 256 | 320 | 512 | 1024 | 2048 |
-| `xgl_detailbuild` | 32 | 48 | 128 | 512 | 2048 |
+| `xgl_detailbuild` | 32 | 48 | 192 | 768 | 3072 |
 | `xgl_shapes` | 1 | 1 | 1 | 1 | 1 |
 | `xgl_shapeworth` | 1 | 1 | .5 | .5 | .5 |
 | `xgl_shapedensity` | 1 | 1 | 2 | 2 | 2 |
 | `xgl_shapereach` | 1 | 1 | 1.25 | 1.25 | 1.25 |
+| `xgl_shapegrain` | 0 | 0 | .6 | .75 | .85 |
 | `xgl_alias_subdivide` | 0 | 0 | 1 | 2 | 2 |
 | `xgl_weapon_subdivide` | 0 | 0 | 0 | 1 | 2 |
 | `xgl_entity_triangles` | 0 | 0 | 512 | 2048 | 16384 |
@@ -62,17 +63,18 @@ what limits `ultra`.
 | `xgl_detaildensity` | 160 | Triangles a face may have for its apparent size: this times its area over its squared distance, up to `xgl_detailface`. Larger gives near faces their limit sooner; 0 gives every face `xgl_detailface`. |
 | `xgl_detailtris` | 3072 | Detailed wall and brush-entity triangles per frame; faces beyond the allowance draw their coarse mesh. |
 | `xgl_detaildistance` | 512 | Distance within which faces are considered for detail and water uses its finer grid. |
-| `xgl_detailbuild` | 128 | Detailed-mesh triangles built per frame; one mesh is always allowed, 0 removes the limit. |
+| `xgl_detailbuild` | 192 | Detailed-mesh triangles built per frame; one mesh is always allowed, 0 removes the limit. |
 | `xgl_shapes` | 1 | Cut walls along the shapes of their textures where a texture has them; 0 draws every wall as a smooth mesh. See [texture shapes](#texture-shapes). |
 | `xgl_shapeworth` | .5 | What a cut along a texture's shapes must gain, as a share of what `xgl_detailerror` and `xgl_detailedge` ask of a split in a smooth mesh, clamped to 1/16–4; smaller makes more cuts, and 1 asks the same of both. |
 | `xgl_shapedensity` | 2 | How many times the pieces that `xgl_detaildensity` pays for at its distance a wall cut along shapes is given, clamped to 1–16. Item boxes have at least 4. |
 | `xgl_shapereach` | 1.25 | How many times `xgl_detaildistance` a wall with shapes is cut out to, clamped to 1–4. Item boxes have at least 2. |
+| `xgl_shapegrain` | .6 | Judge a texture with grain, such as stone blocks, planks or plated metal, with its grain left out as well: the share of a smooth mesh's color error that the texture's pieces may then leave for its walls to be cut along shapes, clamped to 0–.95. Larger passes more textures, for more wall triangles; 0 judges none that way. |
 | `xgl_shapeshade` | 1 | Let the color of each piece of a cut wall run across it as its part of the texture does; 0 draws each piece in one color. |
 | `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand has its own setting. |
 | `xgl_weapon_subdivide` | 0 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
 | `xgl_alias_strips` | 4 | Fewest triangles a run of a model's triangles must have to be sent as a triangle strip; 0 sends every triangle separately. |
 | `xgl_alias_fit` | 1 | Give the corners of a model's triangles the colors that fit its skin best, worked out when a map loads; 0 gives each the texel it lands on. A change takes full effect at the next map load. See [model colors](#model-colors). |
-| `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame, for every model but the weapon in hand; original model triangles remain. |
+| `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame, for every model but the weapon in hand, the nearest models first; original model triangles remain. |
 | `xgl_sprite_cells` | 8 | Sample grid per sprite dimension, clamped to 2–16. |
 | `xgl_playercolors` | 1 | Apply original player shirt/pants palette translations to sampled skins. |
 | `xgl_ambient` | 1 | Ambient contribution, clamped to 0–1; below 1 keeps the world illuminated. |
@@ -90,7 +92,9 @@ what limits `ultra`.
 Changing `xgl_subdivide`, `xgl_detailerror`, `xgl_detailedge`,
 `xgl_detailface`, `xgl_detaildensity`, `xgl_shapes`, `xgl_shapeworth`,
 `xgl_shapedensity` or `xgl_shapeshade` rebuilds the mesh cache. Textures
-are not examined again for it.
+are not examined again for it. Changing `xgl_shapegrain` rebuilds it too,
+and has every wall texture examined again as when the map loaded: which of
+them have shapes was settled the other way.
 
 Settings in configuration files or command-line options override these
 defaults. In particular, `xgl_entity_triangles` is saved in `config.cfg`, so
@@ -186,7 +190,9 @@ open inside a face. Each distinct vertex is colored once and shared by the
 triangles around it. Its texture color is the mean of a box of texels about
 three quarters as wide as the spacing of the vertices around it, taken from
 reduced RGB images. Those share the material memory budget and are never
-uploaded as XGL textures.
+uploaded as XGL textures. Where a texture's coordinates are below zero the
+box lies about the vertex as it does anywhere else; until 0.1.18 it was
+taken one texel off there.
 
 A mesh therefore shows a texture's shapes at about the scale of its
 triangles: with the defaults, features of roughly 16 texels and more, such as
@@ -254,7 +260,7 @@ turns this off and draws every wall as a smooth mesh.
 Each wall texture is examined once, while the map loads:
 
 - The repeat of the texture is divided by the straight cut that most reduces
-  its color error, then either part by its best cut, and so on, up to 48
+  its color error, then either part by its best cut, and so on, up to 96
   pieces. Cuts along the texture's axes are tried at every texel, singly and
   in pairs that take out a thin band of 2 to 12 texels, such as a groove or
   a strip.
@@ -263,7 +269,10 @@ Each wall texture is examined once, while the map loads:
   one at the default detail settings. Until 0.1.17 it stopped at four times
   that, and left faint things in their ground and some shapes half cut out,
   the cross on a health box among them. The textures with shapes have 37
-  pieces at the median where they had 16.
+  pieces at the median where they had 16. A repeat could have 48 pieces
+  until 0.1.18, and 22 of the 62 textures with shapes then had as many as
+  they could; with 96, two do. A wall shows more than 48 of them only from
+  within about 95 units, and a box from within about 135.
 - Where the edge a cut found lies differently in the two halves of a part,
   the cut is tilted to follow it, and kept only if the color really steps
   across the tilted line along its whole length. A part with a tilted side
@@ -300,8 +309,21 @@ Each wall texture is examined once, while the map loads:
   border between repeats is not one more line through a shape.
 - The texture is drawn this way only if the pieces describe it distinctly
   better than a smooth mesh with as many triangles would: they must leave at
-  most 85% of its color error. Rock, brick, wood grain and rough metal do
-  not pass and are drawn as before.
+  most 85% of its color error.
+- Grain counts in both errors alike, since neither pieces nor a smooth mesh
+  can show it, and under much of it the one error is hardly less than the
+  other however clear the texture's shapes are. Stone blocks, planks and
+  plated metal failed for that, joints and all. A texture is therefore
+  judged a second way as well, with its grain left out. The grain is
+  measured as what each texel differs by from the mean of the nine texels
+  about it, and is taken out of both errors, squared; the texture has
+  shapes if the pieces then leave at most `xgl_shapegrain` of what the
+  smooth mesh leaves, six tenths at the default. A texture that passes the
+  first way is never failed by the second. One whose smooth mesh leaves
+  next to nothing but grain, under two levels of 255, is not judged the
+  second way: there is nothing to tell by. Rock, brick and most wood and
+  rough metal pass neither way and are drawn as before. `xgl_shapegrain 0`
+  judges every texture the first way only, as before 0.1.18.
 - A small texture is examined at its own scale. A sign 32 texels square has
   as much to show as a panel of 64, but a mesh with a vertex every 16 texels
   has four vertices for it and pays for two pieces, and on two pieces no
@@ -314,11 +336,23 @@ Each wall texture is examined once, while the map loads:
   edge still has no shapes at any size.
 
 In the shareware episode this selects between none and nearly half of a
-map's wall area: about 46% in `e1m1`, 36% in `e1m5`, 17% in `start`, 3% in
-`e1m2`, `e1m6` and `e1m8` and under 1% elsewhere, and four fifths of the
-faces of the ammunition and health boxes. Of the 97 wall textures with a
-side under 64 texels, 58 have shapes: arrows, the exit sign, keys, runes,
-buttons, small lights, trim strips and the box faces.
+map's wall area: about 44% in `e1m1`, 35% in `e1m5`, 18% in `start`, 15% in
+`e1m6`, 3% in `e1m2`, 2% in `e1m8` and under 1% elsewhere, and four fifths
+of the faces of the ammunition and health boxes. Of the 97 wall textures
+with a side under 64 texels, 58 had shapes before grain was left out:
+arrows, the exit sign, keys, runes, buttons, small lights, trim strips and
+the box faces.
+
+Leaving the grain out adds eight textures at the default of .6: planks,
+the sides of platforms, a slipgate's trim and plated metals. Nearly all the
+wall area they add is one plated metal that covers an eighth of the walls
+of `e1m6`, where 2% were cut before. Higher settings add many more. At .75,
+which `high` has, 87 textures have shapes where 62 had, and 63% of the wall
+area of `e1m2` is cut, 41% of `start`, 24% of `e1m6` and 22% of `e1m4`; at
+.85, 123 textures. The walls so added are cut along their joints and plates
+and stay grainy in between, which no mesh can show: in `demo3`, which plays
+in `e1m6`, the color error of all the walls against the full textures falls
+from 7.2 to 7.1 of 255, for 61% more wall triangles.
 
 A face is cut by the lines of its texture's division, repeated as the
 texture repeats. Pieces share their corners along their sides, so no seam
@@ -395,9 +429,23 @@ are made depends on a step of detail that follows the distance:
 - A wall that is cut stays cut until its nearest face is about 1.4 times
   as far off as where it would first be cut, and a cut face stays in range
   of detail as far beyond its range. Stepping back and forth across either
-  distance then changes nothing. Beyond that the wall goes plain all at
-  once; the cut meshes it had wait in the cache, and serve again if it is
-  cut again before their memory is wanted.
+  distance then changes nothing. Beyond that the wall is cut no longer,
+  all of it at once.
+- A wall too far off for any cut is drawn as a wall without shapes is.
+  Within `xgl_detaildistance`, if it is large enough for a finer mesh at
+  all, eight triangles or more, it has the ordinary one, and what it was cut
+  into gives way to that. Until 0.1.18 it had only its coarse mesh there: a
+  large panel some way off was a few flat triangles among finely meshed
+  neighbors. In the ring beyond that range, or too small for a finer mesh,
+  it has its coarse mesh, and the cut meshes it had wait in the cache and
+  serve again if it is cut again before their memory is wanted. At the
+  default settings walls are cut from so far off that this changes little:
+  under half a percent more wall triangles in the replays. With
+  `xgl_shapeworth`, `xgl_shapedensity` and `xgl_shapereach` at 1 and the
+  rest as at `medium`, the color error of walls with shapes falls by up to
+  .14 of 255 for under 1% more. The boxes are left out of it: every box of
+  a model is drawn from the same meshes, and one too far off to be cut must
+  not take what a nearer one is drawn from.
 - One face has at most 256 triangles. A large face of a busy texture is cut
   at the finest step that fits; that is found out the first time and
   remembered.
@@ -431,7 +479,12 @@ the episode, counted on a development host and not yet timed on the
 machine. Dividing textures further and working out how each part's color
 runs added to it again in 0.1.17: the renderer's work as `e1m1`, `e1m5` and
 `start` load takes 11%, 6% and 19% longer on a development host, also not
-yet timed on the machine.
+yet timed on the machine. More pieces to a repeat and the measuring of
+grain add to it once more in 0.1.18: 20%, 16% and 17% for the same three
+maps at the default settings, and 12% for `e1m6`. `high` and `ultra` pass
+more textures and so divide more of them to the end: there the three maps
+take 20 to 39% and 55 to 127% longer than in 0.1.17. None of that is timed
+on the machine either.
 
 A texture is examined once for as long as it stays loaded, not once a map.
 While a map loads, the textures of the one before are kept; one the new map
@@ -478,9 +531,37 @@ with more walls to cut more of them are waiting their turn at any moment:
 of the faces with shapes between 128 and 768 units off, 4 to 11% are still
 plain for want of their first cut mesh, where 1 to 3% were, and others are
 a step coarser than their distance asks until they are built again.
-`xgl_detailbuild` sets how fast that goes: at 256 the same faces wait 1 to
-4% of the time, for a third more building in each frame. None of this has
-been timed on the machine.
+`xgl_detailbuild`, then 128, sets how fast that goes: at 256 the same faces
+wait 1 to 4% of the time, for a third more building in each frame. None of
+this has been timed on the machine.
+
+With 0.1.18 and the default settings, in the same replays; `demo3` plays in
+`e1m6`:
+
+| | `e1m1` | `e1m5` | `start` | `demo1` | `demo2` | `demo3` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wall triangles a frame, 0.1.17 | 1362 | 994 | 836 | 626 | 742 | 732 |
+| The same, 0.1.18 | 1448 | 1023 | 880 | 630 | 744 | 1176 |
+| In the heaviest twentieth of frames, 0.1.17 | 2930 | 2141 | 1752 | 1095 | 1387 | 1447 |
+| The same, 0.1.18 | 3237 | 2214 | 1992 | 1094 | 1422 | 2036 |
+| Color error of all walls, of 255, 0.1.17 | 9.10 | 7.73 | 6.39 | 5.45 | 5.23 | 7.22 |
+| The same, 0.1.18 | 8.97 | 7.67 | 6.34 | 5.44 | 5.24 | 7.08 |
+
+Three changes are in those figures. Leaving the grain out of the verdict
+(`xgl_shapegrain`) is nearly all of `demo3`: its plated metal walls are cut
+where they were smooth, and it adds 2% in `start` and under 1% elsewhere.
+At the 4.5 microseconds and more that a triangle costs the Sun ZX, the 445
+more a frame in `demo3` are two to four and a half milliseconds: perhaps
+one to two frames a second there, if that demo runs at about the rate of
+`demo1`. `xgl_shapegrain 0` takes them off again. Building meshes half as
+fast again (`xgl_detailbuild` 192 where it was 128) is the 6% in `e1m1`:
+walls are drawn cut sooner after they come into view. Of the faces with
+shapes between 128 and 768 units off, 1 to 6% are still plain for want of
+their first cut mesh, where 4 to 11% were, and the color error of walls
+with shapes in `e1m1` falls from 8.1 to 7.9; the walks build a fifth to a
+third more vertices in each frame. Twice the pieces to a repeat adds under
+1% and shows only close to a wall; in `start` the walls with shapes gain a
+quarter of a level by it. None of this has been timed on the machine.
 
 ### Frame order
 
@@ -565,8 +646,21 @@ colors and 1 MiB for meshes, normal tables and work space. A model whose
 caches cannot be built is drawn by direct recursion instead.
 
 `xgl_alias_subdivide` and `xgl_entity_triangles` bound the extra triangles.
-The allowance is spent in visible-list order whatever the drawing order.
-The [view weapon](#view-weapon) is apart from both.
+The allowance goes to the nearest models first. It is shared out among all
+the models in view before any is drawn, so the drawing order and a worker
+thread make no difference to it. Until 0.1.18 it went in the order of the
+engine's list of visible models, which is no order of nearness: of two
+models alike and side by side it was chance which was the finer. A model
+that had some of the allowance when it was last shared out counts as half
+as far again nearer than it is, and so keeps what it has until another is
+clearly nearer; two models about as far off would otherwise change places
+with every step the viewer took, and each change shows on both. In replays
+of the three demos as many models are divided as before, 34% of those in
+range, and a model's depth changes from one frame to the next 1.6% of the
+time where it was 1.8%; without that margin it would be 2.4%. Which models
+are divided does change: gibs, a scrag's spit and flames more often; keys,
+zombies' heads and scrags less. The [view weapon](#view-weapon) is apart
+from both.
 
 A model's drawing commands name most of its vertices several times: once
 for each strip or fan that passes through, and again where the skin has a

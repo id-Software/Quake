@@ -2115,7 +2115,8 @@ static void test_alias_state_order(void)
         draw_entities();
         /* Both unlit flames are drawn first, then both lit models: one
          * illumination change, not three. The detail allowance still goes
-         * to the first model in the visible list, although it now draws third. */
+         * to the nearest model, the first in the visible list, although it
+         * now draws third. */
         assert(draw_calls == 4 && captured_count == 21);
         assert(draw_log_lit[0] == 0 && draw_log_lit[1] == 0);
         assert(draw_log_lit[2] == 2 && draw_log_lit[3] == 2);
@@ -2158,6 +2159,145 @@ static void test_alias_state_order(void)
         XGL_AliasFinishFrame();
     }
     smp_active = take_jobs = 0;
+    cl_numvisedicts = 0;
+    XGL_EntitiesShutdown();
+}
+
+/* The allowance for subdividing models goes to the nearest of them first,
+ * whatever their order in the visible list: in list order it was chance
+ * which of two alike was the finer. Each model here is one triangle, or
+ * two; divided once it is four times as many, three or six of them from
+ * the allowance. Models are drawn in list order as before. */
+static int allowance_base[4];
+
+/* One frame of four models with so much allowance: how many times each is
+ * divided, in list order, and what was taken of the allowance. On the
+ * serial path, and planned ahead as for a worker. */
+static void allowance_frame(float allowance, int d0, int d1, int d2, int d3, int used)
+{
+    int depth[4], i, smp, vertices, serial_vertices;
+    depth[0] = d0; depth[1] = d1; depth[2] = d2; depth[3] = d3;
+    xgl_entity_triangles.value = allowance;
+    serial_vertices = 0;
+    for (smp = 0; smp < 2; ++smp) {
+        smp_active = smp;
+        captured_count = draw_calls = 0;
+        if (smp) XGL_AliasPrepareFrame();
+        draw_entities();
+        assert(xgl_entity_extra_used == used);
+        vertices = 0;
+        for (i = 0; i < 4; ++i) {
+            assert((xgl_alias_plan[i] & 3) == depth[i]);
+            vertices += 3 * allowance_base[i] << (2 * depth[i]);
+            if (!smp) assert(draw_log_count[i] == 3 * allowance_base[i] << (2 * depth[i]));
+        }
+        assert(captured_count == vertices);
+        if (!smp) { assert(draw_calls == 4); serial_vertices = vertices; }
+        else { assert(vertices == serial_vertices); XGL_AliasFinishFrame(); }
+    }
+    smp_active = 0;
+}
+
+static void test_alias_allowance_nearest_first(void)
+{
+    static union { double alignment; byte bytes[32768]; } large_storage;
+    static model_t large_model;
+    static const float x[4] = {300, 100, 200, 400};
+    int i;
+    reset_test();
+    /* A model of two triangles, kept aside, and then the one of one. */
+    make_alias(4);
+    memcpy(&large_storage, &alias_storage, sizeof(large_storage));
+    large_model = alias_model;
+    large_model.cache.data = large_storage.bytes;
+    strcpy(large_model.name, "progs/ogre.mdl");
+    make_alias(3);
+    strcpy(alias_model.name, "progs/soldier.mdl");
+    for (i = 2; i <= 4; ++i) cl_entities[i] = cl_entities[1];
+    for (i = 0; i < 4; ++i) {
+        cl_entities[i + 1].origin[0] = x[i];
+        cl_visedicts[i] = &cl_entities[i + 1];
+        allowance_base[i] = 1;
+    }
+    cl_numvisedicts = 4;
+    xgl_alias_subdivide.value = 1;
+    test_gamma = 1;
+    for (i = 0; i < 256; ++i) gamma_output[i] = (float)(255 - i) / 255.0f;
+    /* For one: the second in the list, which is nearest. */
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    /* For two: that one and the third, the next nearest. */
+    allowance_frame(8, 0, 1, 1, 0, 6);
+    /* For three, and for all. */
+    allowance_frame(9, 1, 1, 1, 0, 9);
+    allowance_frame(12, 1, 1, 1, 1, 12);
+    /* A model too large for what is left is passed over, and a farther one
+     * that fits has it: the nearest is now of two triangles, and five are
+     * not enough for it. With six it has them, and none is left over. */
+    cl_entities[2].model = &large_model;
+    allowance_base[1] = 2;
+    allowance_frame(5, 0, 0, 1, 0, 3);
+    allowance_frame(6, 0, 1, 0, 0, 6);
+    cl_entities[2].model = &alias_model;
+    allowance_base[1] = 1;
+    /* Equally far, the earlier in the list has it. */
+    cl_entities[1].origin[0] = 0; cl_entities[1].origin[1] = 150;
+    cl_entities[2].origin[0] = 300;
+    cl_entities[3].origin[0] = 150;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    allowance_frame(6, 1, 0, 1, 0, 6);
+    /* Nearest is nearest the viewer, wherever the viewer stands: from
+     * beside the first in the list, the order is first, fourth, third. */
+    for (i = 0; i < 4; ++i) {
+        cl_entities[i + 1].origin[0] = x[i]; cl_entities[i + 1].origin[1] = 0;
+    }
+    r_origin[0] = 320;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    allowance_frame(6, 1, 0, 0, 1, 6);
+    allowance_frame(9, 1, 0, 1, 1, 9);
+    r_origin[0] = 0;
+    /* Two about as far off do not change places as the viewer moves: the
+     * one that has the allowance keeps it until the other is half as near
+     * again. The first is at 100 and has it; the second comes from 140 to
+     * 90 and to 70, and takes it only past two thirds of 100. Then the
+     * first, at 100 against 70, does not take it back, and does at 45. */
+    cl_entities[1].origin[0] = 100; cl_entities[2].origin[0] = 140;
+    cl_entities[3].origin[0] = 400; cl_entities[4].origin[0] = 450;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    cl_entities[2].origin[0] = 90;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    cl_entities[2].origin[0] = 70;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    cl_entities[2].origin[0] = 64;
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    cl_entities[2].origin[0] = 70;
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    cl_entities[1].origin[0] = 48;
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    cl_entities[1].origin[0] = 45;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    /* A new start forgets who had it: the nearer has it at once. */
+    cl_entities[1].origin[0] = 100; cl_entities[2].origin[0] = 140;
+    allowance_frame(3, 1, 0, 0, 0, 3);
+    cl_entities[2].origin[0] = 90;
+    XGL_EntitiesShutdown();
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    /* Each of those that had it keeps it so, not the nearest alone. With
+     * enough for two, the first two have it, at 100 and 110; the third,
+     * come to 90, takes it from neither, and at 70 from the farther. */
+    XGL_EntitiesShutdown();
+    cl_entities[1].origin[0] = 100; cl_entities[2].origin[0] = 110;
+    allowance_frame(6, 1, 1, 0, 0, 6);
+    cl_entities[3].origin[0] = 90;
+    allowance_frame(6, 1, 1, 0, 0, 6);
+    cl_entities[3].origin[0] = 70;
+    allowance_frame(6, 1, 0, 1, 0, 6);
+    /* How far is reckoned every way: a model overhead, 60 along and 120
+     * up, is farther off than one 100 along. */
+    XGL_EntitiesShutdown();
+    cl_entities[1].origin[0] = 60; cl_entities[1].origin[2] = 120;
+    cl_entities[2].origin[0] = 100; cl_entities[3].origin[0] = 400;
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    cl_entities[1].origin[2] = 0;
     cl_numvisedicts = 0;
     XGL_EntitiesShutdown();
 }
@@ -2677,6 +2817,7 @@ int main(void)
     test_smp_alias_frame();
     test_alias_identity_fast_path();
     test_alias_state_order();
+    test_alias_allowance_nearest_first();
     test_alias_cached_mesh_equivalence();
     test_alias_pose_canceling_normals();
     test_alias_seam_canceling_normals();

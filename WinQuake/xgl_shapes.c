@@ -83,6 +83,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
  * the shareware maps tilting never brings a texture more than four
  * hundredths nearer, so none that begins above this gets under the mark. */
 #define XGL_SHAPE_HOPE .90
+/* A texture with grain is judged a second way, when that is asked: see
+ * XGL_ShapesJudge. Its grain is taken out of both errors, unless the smooth
+ * mesh's is then under this, squared: next to nothing but grain is left,
+ * and there is nothing to tell by. */
+#define XGL_SHAPE_GRAIN_LEAST 4.0
+/* The most that may be asked: at one, any texture would pass. */
+#define XGL_SHAPE_GRAIN_MOST .95f
 /* A thin band is at most this many texels across. */
 #define XGL_SHAPE_BAND 12
 /* A tilted cut must gain this much more than the best upright one, lie at
@@ -160,8 +167,16 @@ typedef struct {
     int band;
 } xgl_shape_cut_t;
 
+/* The share of a smooth mesh's error that the pieces of a texture with
+ * grain may leave, the grain left out of both; zero to judge no texture
+ * that way. Set by XGL_ShapesJudge. */
+static float xgl_shape_grain;
+
 static struct {
     int width, height, count;
+    /* The grain of the texture, as a mean square: worked out only when
+     * textures are judged by it. */
+    double grain;
     /* Each texel from the chosen origin: red, green, blue, and the sum of
      * their squares. */
     unsigned int (*texel)[4];
@@ -977,6 +992,83 @@ static void XGL_ShapeTake (int index, int parent, int far)
     }
 }
 
+/* For one row of the texture in hand: each texel and its two neighbors
+ * along the row added together, in each color. The texture repeats. */
+static void XGL_ShapeAcross (int y, unsigned short (*sums)[3])
+{
+    const unsigned int *texel, *left, *right;
+    int x, w;
+    w = xgl_shape.width;
+    texel = XGL_SHAPE_TEXEL(0, y);
+    left = texel + 4 * (w - 1);
+    for (x = 0; x < w; ++x, left = texel, texel += 4) {
+        right = x + 1 < w ? texel + 4 : XGL_SHAPE_TEXEL(0, y);
+        sums[x][0] = (unsigned short)(left[0] + texel[0] + right[0]);
+        sums[x][1] = (unsigned short)(left[1] + texel[1] + right[1]);
+        sums[x][2] = (unsigned short)(left[2] + texel[2] + right[2]);
+    }
+}
+
+/* The grain of the texture in hand: the mean square, over its texels and
+ * the three colors, of what each texel differs by from the mean of the nine
+ * about it, itself among them. Such a mean keeps a ninth of the grain it is
+ * taken over, so what is left is eight ninths, and is scaled up for it. The
+ * texture repeats, and so do the nine. In whole numbers: nine times the
+ * texel less the sum of the nine, squared, is 81 times the square wanted. */
+static double XGL_ShapeGrain (void)
+{
+    static unsigned short across[3][XGL_SHAPE_SIDE][3];
+    unsigned short (*above)[3], (*level)[3], (*below)[3], (*spare)[3];
+    const unsigned int *texel;
+    double total;
+    unsigned int row;
+    int x, y, c, w, h, difference;
+    w = xgl_shape.width; h = xgl_shape.height;
+    above = across[0]; level = across[1]; below = across[2];
+    XGL_ShapeAcross(h - 1, above);
+    XGL_ShapeAcross(0, level);
+    total = 0;
+    for (y = 0; y < h; ++y) {
+        if ((y & 63) == 63) XGL_AudioUpdate();
+        XGL_ShapeAcross(y + 1 < h ? y + 1 : 0, below);
+        texel = XGL_SHAPE_TEXEL(0, y);
+        /* A row's squares come to under 2 to the 32nd: 256 texels, three
+         * colors, and at most 9 times 255 squared in each. */
+        row = 0;
+        for (x = 0; x < w; ++x, texel += 4)
+            for (c = 0; c < 3; ++c) {
+                difference = 9 * (int)texel[c] - (above[x][c] + level[x][c] + below[x][c]);
+                row += (unsigned int)(difference * difference);
+            }
+        total += row;
+        spare = above; above = level; level = below; below = spare;
+    }
+    return total / (81.0 * 3.0 * w * h) * (9.0 / 8.0);
+}
+
+/* Whether pieces that leave so much error describe the texture distinctly
+ * better than the smooth mesh, which leaves `smooth`: they leave under
+ * `share` of it.
+ *
+ * Grain is error that neither can show, and where there is much of it the
+ * one leaves hardly less than the other, however clear the texture's shapes
+ * are: stone blocks, tiles and planks have their joints, and failed. When
+ * textures are judged by it too, one also passes if, the grain left out of
+ * both errors, the pieces leave under the share asked for that; by as much
+ * more as `share` is more than XGL_SHAPE_BETTER. A texture that passes the
+ * first way is never failed by the second. */
+static int XGL_ShapeBetter (double pieces_error, double smooth, double share)
+{
+    double pieces2, smooth2, grain_share;
+    if (pieces_error < smooth * share) return 1;
+    if (!(xgl_shape_grain > 0)) return 0;
+    smooth2 = smooth * smooth - xgl_shape.grain;
+    if (smooth2 < XGL_SHAPE_GRAIN_LEAST) return 0;
+    pieces2 = pieces_error * pieces_error - xgl_shape.grain;
+    grain_share = xgl_shape_grain + (share - XGL_SHAPE_BETTER);
+    return (pieces2 > 0 ? pieces2 : 0) < smooth2 * grain_share * grain_share;
+}
+
 /* Divide the repeat, most telling cut first, and say whether the texture
  * has shapes. First with upright and level cuts only, as far as the verdict
  * looks: a texture nowhere near having shapes is left at that. One that may
@@ -1053,18 +1145,20 @@ static int XGL_ShapeDivide (double smooth)
             pieces_error = sqrt((rest > 0 ? rest : 0) / texels);
             if (leaves < enough) continue;
             judged = 1;
-            structured = pieces_error < smooth * XGL_SHAPE_BETTER && smooth - pieces_error >= XGL_SHAPE_MARGIN;
+            structured = XGL_ShapeBetter(pieces_error, smooth, XGL_SHAPE_BETTER) &&
+                         smooth - pieces_error >= XGL_SHAPE_MARGIN;
             if (tilt && pieces_error > plain_error * (1 + 1e-9)) { worse = 1; break; }
             /* Tilting may yet win a near miss, so the first pass ends here. */
             if (!pass || !structured) break;
         }
         if (!judged) {
-            structured = pieces_error < smooth * XGL_SHAPE_BETTER && smooth - pieces_error >= XGL_SHAPE_MARGIN;
+            structured = XGL_ShapeBetter(pieces_error, smooth, XGL_SHAPE_BETTER) &&
+                         smooth - pieces_error >= XGL_SHAPE_MARGIN;
             if (tilt && pieces_error > plain_error * (1 + 1e-9)) worse = 1;
         }
         if (!pass) {
             plain_error = pieces_error;
-            if (!(pieces_error < smooth * XGL_SHAPE_HOPE)) break;
+            if (!XGL_ShapeBetter(pieces_error, smooth, XGL_SHAPE_HOPE)) break;
         } else if (!worse) break;
     }
     return structured;
@@ -1233,6 +1327,7 @@ static xgl_shape_node_t *XGL_ShapeAnalyse (const byte *texels, int width, int he
     part->x1 = width; part->y1 = height; part->rect = 1;
     part->child[0] = part->child[1] = -1;
     for (c = 0; c < 3; ++c) part->color[c] = (byte)(part->sum[c] / part->n + .5);
+    xgl_shape.grain = xgl_shape_grain > 0 ? XGL_ShapeGrain() : 0;
     nodes = NULL;
     if (XGL_ShapeDivide(XGL_ShapeSmooth()) && xgl_shape.count >= 3) {
         nodes = (xgl_shape_node_t *)malloc((size_t)xgl_shape.count * sizeof(*nodes));
@@ -1337,6 +1432,18 @@ void XGL_ShapesClear (void)
     free(xgl_shape_entries);
     xgl_shape_entries = NULL;
     xgl_shape_examined = xgl_shape_found = 0;
+}
+
+/* How textures with grain are judged from now on: see XGL_ShapeBetter. At
+ * zero or less, none is judged with its grain left out. */
+void XGL_ShapesJudge (float grain)
+{
+    if (!(grain > 0)) grain = 0;
+    if (grain > XGL_SHAPE_GRAIN_MOST) grain = XGL_SHAPE_GRAIN_MOST;
+    if (grain == xgl_shape_grain) return;
+    /* Which textures have shapes was settled under the other judgement. */
+    XGL_ShapesClear();
+    xgl_shape_grain = grain;
 }
 
 /* The textures of a new map are loaded. What is known of a texture that

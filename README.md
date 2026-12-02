@@ -110,6 +110,7 @@ than leaving it out.
 | `+xgl_shapes 0` | Draw every wall as a smooth mesh. By default walls whose textures have clear shapes are cut along them; see [texture shapes](docs/render.md#texture-shapes). |
 | `+xgl_shapeworth 1 +xgl_shapedensity 1 +xgl_shapereach 1` | Cut such walls only as finely and as far off as the other detail settings allow, as `low` and `ultralow` do. From `medium` up a cut is made for half the gain (`.5`), a wall has twice the pieces for its distance (`2`) and is cut a quarter beyond the detail range (`1.25`), for more wall triangles. |
 | `+xgl_shapeshade 0` | Draw each piece of a cut wall in one flat color. By default its color runs across it as that part of the texture does, at no cost in triangles. |
+| `+xgl_shapegrain 0` | Judge which textures have shapes with their grain counted in full, as before 0.1.18. From `medium` up, stone blocks, planks and plated metal are also judged with the grain left out (`.6`, and `.75` and `.85` at `high` and `ultra`) and more walls are cut along shapes, for more wall triangles: at the default mostly in `e1m6`. |
 | `+xgl_keepbar 0` | Clear and redraw the status bar every frame. By default an unchanged bar is left in place in small windows. |
 | `+xgl_profile 0` | Disable profiling for FPS measurements. Use 1 for summary timings or 2 for detail. |
 
