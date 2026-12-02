@@ -83,19 +83,19 @@ static const char *const xgl_quality_settings[] = {
     "xgl_subdivide", "xgl_detailerror", "xgl_detailedge", "xgl_detailface", "xgl_detaildensity",
     "xgl_detailtris", "xgl_detaildistance", "xgl_detailbuild", "xgl_shapes",
     "xgl_shapeworth", "xgl_shapedensity", "xgl_shapereach", "xgl_shapegrain",
-    "xgl_alias_subdivide", "xgl_weapon_subdivide", "xgl_entity_triangles", "xgl_sprite_cells",
-    "xgl_hudpieces"
+    "xgl_alias_subdivide", "xgl_weapon_subdivide", "xgl_flame_subdivide", "xgl_entity_triangles",
+    "xgl_sprite_cells", "xgl_hudpieces"
 };
 #define XGL_QUALITY_SETTINGS ((int)(sizeof(xgl_quality_settings) / sizeof(xgl_quality_settings[0])))
 static const struct {
     const char *name;
     const char *values[XGL_QUALITY_SETTINGS];
 } xgl_quality_tiers[] = {
-    {"ultralow", {"256", "48", "48",   "32",  "30",   "256",  "256",   "32", "1",  "1", "1",    "1",   "0", "0", "0",     "0",  "2",  "4"}},
-    {"low",    {"256", "32", "32",   "64",  "60",   "512",  "320",   "48", "1",  "1", "1",    "1",   "0", "0", "0",     "0",  "4",  "8"}},
-    {"medium", {"128", "16", "16",  "192", "160",  "3072",  "512",  "192", "1", ".5", "2", "1.25",  ".6", "1", "0",   "512",  "8", "16"}},
-    {"high",   { "64", "10", "10",  "384", "320", "12288", "1024",  "768", "1", ".5", "2", "1.25", ".75", "2", "1",  "2048", "12", "32"}},
-    {"ultra",  { "32",  "6",  "6", "1024", "640", "32768", "2048", "3072", "1", ".5", "2", "1.25", ".85", "2", "2", "16384", "16", "64"}}
+    {"ultralow", {"256", "48", "48",   "32",  "30",   "256",  "256",   "32", "1",  "1", "1",    "1",   "0", "0", "0", "0",     "0",  "2",  "4"}},
+    {"low",    {"256", "32", "32",   "64",  "60",   "512",  "320",   "48", "1",  "1", "1",    "1",   "0", "0", "0", "0",     "0",  "4",  "8"}},
+    {"medium", {"128", "16", "16",  "192", "160",  "3072",  "512",  "192", "1", ".5", "2", "1.25",  ".6", "1", "0", "0",   "512",  "8", "16"}},
+    {"high",   { "64", "10", "10",  "384", "320", "12288", "1024",  "768", "1", ".5", "2", "1.25", ".75", "2", "1", "2",  "2048", "12", "32"}},
+    {"ultra",  { "32",  "6",  "6", "1024", "640", "32768", "2048", "3072", "1", ".5", "2", "1.25", ".85", "2", "2", "2", "16384", "16", "64"}}
 };
 /* Each tier is a guess at what one kind of Sun graphics hardware can draw,
  * and may be asked for by that hardware's name. Medium is the ZX the

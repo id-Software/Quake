@@ -52,6 +52,12 @@ static cvar_t xgl_alias_subdivide = {"xgl_alias_subdivide", "1", true, false, 0,
  * several hundred triangles in every frame, so it keeps its original
  * triangles unless asked. */
 static cvar_t xgl_weapon_subdivide = {"xgl_weapon_subdivide", "0", false, false, 0, NULL};
+/* How many times the triangles of a torch's flame may be divided in four, 0
+ * to 2, and never more than xgl_alias_subdivide gives the other models. A
+ * flame keeps its original triangles unless asked, as from medium down;
+ * where flames are divided they have the allowance last, after every other
+ * model in view. */
+static cvar_t xgl_flame_subdivide = {"xgl_flame_subdivide", "0", false, false, 0, NULL};
 /* Whether a model's corners have the colors that fit its skin best
  * (xgl_aliasfit.c) or, at 0, each the texel it lands on. */
 static cvar_t xgl_alias_fit = {"xgl_alias_fit", "1", false, false, 0, NULL};
@@ -245,6 +251,8 @@ static int xgl_alias_divided_count;
 static void XGL_RunAliasJob(void *argument);
 static void XGL_JoinAliasJobs(void);
 static int XGL_EntitySetting(float value, int low, int high);
+static int XGL_AliasIsFlame(const model_t *model);
+static int XGL_AliasDeepest(const model_t *model);
 
 void XGL_AliasFinishFrame(void)
 {
@@ -654,8 +662,8 @@ void XGL_AliasNewMap(void)
         XGL_AudioUnlock();
         if (!copy) continue;
         weapon = !strncmp(model->name, "progs/v_", 8);
-        deepest = XGL_EntitySetting(weapon ? xgl_weapon_subdivide.value :
-                                    xgl_alias_subdivide.value, 0, 2);
+        deepest = weapon ? XGL_EntitySetting(xgl_weapon_subdivide.value, 0, 2) :
+                           XGL_AliasDeepest(model);
         for (depth = weapon ? deepest : 0; depth <= deepest; ++depth) {
             if (depth && !weapon && triangles * ((1 << (2 * depth)) - 1) > budget) continue;
             for (j = 0; j < material_count; ++j) {
@@ -1641,6 +1649,7 @@ void XGL_EntitiesInit(void)
     XGL_EntitiesShutdown();
     Cvar_RegisterVariable(&xgl_alias_subdivide);
     Cvar_RegisterVariable(&xgl_weapon_subdivide);
+    Cvar_RegisterVariable(&xgl_flame_subdivide);
     Cvar_RegisterVariable(&xgl_alias_fit);
     Cvar_RegisterVariable(&xgl_sprite_cells);
     Cvar_RegisterVariable(&xgl_entity_triangles);
@@ -1785,7 +1794,7 @@ static int XGL_AliasDepth(entity_t *entity, int triangles)
      * view: it is neither held to the other models' allowance, which it
      * used to be given the leavings of, nor counted against it. */
     if (entity == &cl.viewent) return XGL_EntitySetting(xgl_weapon_subdivide.value, 0, 2);
-    depth = XGL_EntitySetting(xgl_alias_subdivide.value, 0, 2);
+    depth = XGL_AliasDeepest(entity->model);
     VectorSubtract(entity->origin, r_origin, distance);
     if (DotProduct(distance, distance) > 512.0f * 512.0f) depth = 0;
     else if (depth > 1 && DotProduct(distance, distance) > 192.0f * 192.0f) depth = 1;
@@ -1901,6 +1910,20 @@ static int XGL_AliasIsFlame(const model_t *model)
 {
     return !strcmp(model->name, "progs/flame.mdl") ||
            !strcmp(model->name, "progs/flame2.mdl");
+}
+
+/* The deepest a model's triangles may be divided, the weapon in hand apart:
+ * what xgl_alias_subdivide says, and for a flame no deeper than
+ * xgl_flame_subdivide. */
+static int XGL_AliasDeepest(const model_t *model)
+{
+    int depth, flame;
+    depth = XGL_EntitySetting(xgl_alias_subdivide.value, 0, 2);
+    if (depth && XGL_AliasIsFlame(model)) {
+        flame = XGL_EntitySetting(xgl_flame_subdivide.value, 0, 2);
+        if (flame < depth) depth = flame;
+    }
+    return depth;
 }
 
 static int XGL_AliasCulled(entity_t *entity)
@@ -2120,16 +2143,22 @@ static void XGL_DrawAlias(entity_t *entity)
  * Two models about as far off would change places as the viewer moved, and
  * each change shows on both. One that was divided in the frame before
  * therefore counts as half as far again nearer than it is: it gives way
- * only to one that is clearly nearer. */
+ * only to one that is clearly nearer.
+ *
+ * The flames of torches come after every other model, however near they
+ * are, and in the same order among themselves: a room has many, and what
+ * they took the monsters and items in it went without. (Whether they are
+ * divided at all is xgl_flame_subdivide.) */
 #define XGL_ALIAS_KEEP 1.5f
 static void XGL_PlanAliasEntities(void)
 {
     static short order[MAX_VISEDICTS], triangles[MAX_VISEDICTS];
     static float distance[MAX_VISEDICTS];
+    static byte flame[MAX_VISEDICTS];
     entity_t *entity;
     aliashdr_t *header;
     vec3_t delta;
-    int i, j, base, count, depth;
+    int i, j, before, base, count, depth;
     xgl_entity_extra_used = 0;
     count = 0;
     for (i = 0; i < cl_numvisedicts; ++i) {
@@ -2149,7 +2178,13 @@ static void XGL_PlanAliasEntities(void)
         for (j = 0; j < xgl_alias_divided_count && xgl_alias_divided[j] != entity; ++j) {}
         if (j < xgl_alias_divided_count) distance[i] *= 1 / (XGL_ALIAS_KEEP * XGL_ALIAS_KEEP);
         triangles[i] = (short)(base < 32767 ? base : 32767);
-        for (j = count++; j > 0 && distance[order[j - 1]] > distance[i]; --j) order[j] = order[j - 1];
+        flame[i] = (byte)XGL_AliasIsFlame(entity->model);
+        for (j = count++; j > 0; --j) {
+            before = order[j - 1];
+            if (flame[before] < flame[i] ||
+                (flame[before] == flame[i] && distance[before] <= distance[i])) break;
+            order[j] = order[j - 1];
+        }
         order[j] = (short)i;
     }
     xgl_alias_divided_count = 0;
@@ -2158,7 +2193,7 @@ static void XGL_PlanAliasEntities(void)
         entity = cl_visedicts[i];
         depth = XGL_AliasDepth(entity, triangles[i]);
         if (depth > 0) xgl_alias_divided[xgl_alias_divided_count++] = entity;
-        xgl_alias_plan[i] = (signed char)(depth | (XGL_AliasIsFlame(entity->model) ? XGL_ALIAS_FLAME : 0));
+        xgl_alias_plan[i] = (signed char)(depth | (flame[i] ? XGL_ALIAS_FLAME : 0));
     }
     xgl_alias_planned = 1;
 }

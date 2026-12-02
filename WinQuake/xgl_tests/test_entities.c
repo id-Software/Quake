@@ -460,6 +460,8 @@ static void reset_test(void)
     r_drawentities.value = r_drawviewmodel.value = 1;
     xgl_alias_subdivide.value = 0;
     xgl_weapon_subdivide.value = 0;
+    /* A flame is divided as any model is, except in the test of that. */
+    xgl_flame_subdivide.value = 2;
     /* Corners have the texels under them except in the test of fitting. */
     xgl_alias_fit.value = 0;
     texel_calls = texel_material = fit_calls = fit_fail = console_lines = 0;
@@ -966,6 +968,26 @@ static void test_alias_fit(void)
     ++material_revision; fit_calls = 0;
     XGL_AliasNewMap();
     assert(fit_calls == 1 && fit_log[0].depth == 0);
+    /* A flame is fitted only as deep as its own setting lets it be
+     * divided, and never deeper than the other models' setting. */
+    strcpy(alias_model.name, "progs/flame.mdl");
+    xgl_entity_triangles.value = 2048;
+    xgl_flame_subdivide.value = 0;
+    ++material_revision; fit_calls = 0;
+    XGL_AliasNewMap();
+    assert(fit_calls == 1 && fit_log[0].depth == 0);
+    xgl_flame_subdivide.value = 1;
+    ++material_revision; fit_calls = 0;
+    XGL_AliasNewMap();
+    assert(fit_calls == 2 && fit_log[0].depth == 0 && fit_log[1].depth == 1);
+    xgl_flame_subdivide.value = 2;
+    xgl_alias_subdivide.value = 1;
+    ++material_revision; fit_calls = 0;
+    XGL_AliasNewMap();
+    assert(fit_calls == 2 && fit_log[1].depth == 1);
+    strcpy(alias_model.name, "progs/player.mdl");
+    xgl_alias_subdivide.value = 2;
+    xgl_entity_triangles.value = 2;
 
     /* Every skin of a model, and every frame of a skin that has several. */
     xgl_alias_subdivide.value = 0;
@@ -2175,7 +2197,7 @@ static int allowance_base[4];
  * serial path, and planned ahead as for a worker. */
 static void allowance_frame(float allowance, int d0, int d1, int d2, int d3, int used)
 {
-    int depth[4], i, smp, vertices, serial_vertices;
+    int depth[4], i, pass, drawn, smp, vertices, serial_vertices;
     depth[0] = d0; depth[1] = d1; depth[2] = d2; depth[3] = d3;
     xgl_entity_triangles.value = allowance;
     serial_vertices = 0;
@@ -2185,12 +2207,17 @@ static void allowance_frame(float allowance, int d0, int d1, int d2, int d3, int
         if (smp) XGL_AliasPrepareFrame();
         draw_entities();
         assert(xgl_entity_extra_used == used);
-        vertices = 0;
-        for (i = 0; i < 4; ++i) {
-            assert((xgl_alias_plan[i] & 3) == depth[i]);
-            vertices += 3 * allowance_base[i] << (2 * depth[i]);
-            if (!smp) assert(draw_log_count[i] == 3 * allowance_base[i] << (2 * depth[i]));
-        }
+        vertices = drawn = 0;
+        /* Flames are drawn before the other models, each in list order. */
+        for (pass = 0; pass < 2; ++pass)
+            for (i = 0; i < 4; ++i) {
+                if (((xgl_alias_plan[i] & XGL_ALIAS_FLAME) != 0) == pass) continue;
+                assert((xgl_alias_plan[i] & 3) == depth[i]);
+                vertices += 3 * allowance_base[i] << (2 * depth[i]);
+                if (!smp) assert(draw_log_count[drawn] == 3 * allowance_base[i] << (2 * depth[i]));
+                ++drawn;
+            }
+        assert(drawn == 4);
         assert(captured_count == vertices);
         if (!smp) { assert(draw_calls == 4); serial_vertices = vertices; }
         else { assert(vertices == serial_vertices); XGL_AliasFinishFrame(); }
@@ -2298,6 +2325,92 @@ static void test_alias_allowance_nearest_first(void)
     cl_entities[2].origin[0] = 100; cl_entities[3].origin[0] = 400;
     allowance_frame(3, 0, 1, 0, 0, 3);
     cl_entities[1].origin[2] = 0;
+    cl_numvisedicts = 0;
+    XGL_EntitiesShutdown();
+}
+
+/* The flames of torches. They keep their own triangles unless their setting
+ * says otherwise, and take nothing of the allowance then; where they are
+ * divided it is after every other model in view, however near they are. */
+static void test_flame_subdivision(void)
+{
+    static union { double alignment; byte bytes[32768]; } flame_storage;
+    static model_t flames[2];
+    static const float x[4] = {100, 200, 300, 400};
+    int i;
+    reset_test();
+    make_alias(3);
+    memcpy(&flame_storage, &alias_storage, sizeof(flame_storage));
+    flames[0] = alias_model;
+    flames[0].cache.data = flame_storage.bytes;
+    flames[1] = flames[0];
+    strcpy(flames[0].name, "progs/flame.mdl");
+    strcpy(flames[1].name, "progs/flame2.mdl");
+    strcpy(alias_model.name, "progs/soldier.mdl");
+    for (i = 2; i <= 4; ++i) cl_entities[i] = cl_entities[1];
+    for (i = 0; i < 4; ++i) {
+        cl_entities[i + 1].origin[0] = x[i];
+        cl_visedicts[i] = &cl_entities[i + 1];
+        allowance_base[i] = 1;
+    }
+    cl_numvisedicts = 4;
+    /* The nearest and the third are flames, one of each kind. */
+    cl_entities[1].model = &flames[0];
+    cl_entities[3].model = &flames[1];
+    xgl_alias_subdivide.value = 1;
+    test_gamma = 1;
+    for (i = 0; i < 256; ++i) gamma_output[i] = (float)(255 - i) / 255.0f;
+    /* Not asked: neither flame is divided, though there is allowance for
+     * all four, and none of it is counted for them. They are flames to the
+     * drawing all the same. */
+    xgl_flame_subdivide.value = 0;
+    allowance_frame(12, 0, 1, 0, 1, 6);
+    assert((xgl_alias_plan[0] & XGL_ALIAS_FLAME) && (xgl_alias_plan[2] & XGL_ALIAS_FLAME));
+    assert(!(xgl_alias_plan[1] & XGL_ALIAS_FLAME) && !(xgl_alias_plan[3] & XGL_ALIAS_FLAME));
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    /* Less than nothing is nothing. */
+    xgl_flame_subdivide.value = -1;
+    allowance_frame(12, 0, 1, 0, 1, 6);
+    /* Asked: the flames come after the others. With allowance for one it
+     * is the nearer soldier, at 200, though a flame is at 100; for two,
+     * both soldiers, though the other flame is nearer than the second. */
+    xgl_flame_subdivide.value = 1;
+    XGL_EntitiesShutdown();
+    allowance_frame(3, 0, 1, 0, 0, 3);
+    allowance_frame(6, 0, 1, 0, 1, 6);
+    /* For three, the nearer flame as well; and for all. */
+    allowance_frame(9, 1, 1, 0, 1, 9);
+    assert((xgl_alias_plan[0] & XGL_ALIAS_FLAME) && (xgl_alias_plan[2] & XGL_ALIAS_FLAME));
+    allowance_frame(12, 1, 1, 1, 1, 12);
+    /* Among themselves the flames are as other models are: the one that
+     * has it keeps it until the other is half as near again. */
+    allowance_frame(9, 1, 1, 0, 1, 9);
+    cl_entities[3].origin[0] = 90;
+    allowance_frame(9, 1, 1, 0, 1, 9);
+    cl_entities[3].origin[0] = 60;
+    allowance_frame(9, 0, 1, 1, 1, 9);
+    /* But a flame that has it does not keep it from a soldier: with
+     * allowance for two again, the soldiers have it, at 200 and 400. */
+    allowance_frame(6, 0, 1, 0, 1, 6);
+    /* How deep: no deeper than its own setting, nor than the other
+     * models'. Within 192 units a model may be divided twice: a soldier at
+     * 150 is, for 15 more triangles, and the flame at 100 once, for 3. */
+    XGL_EntitiesShutdown();
+    cl_entities[3].origin[0] = 300;
+    cl_entities[2].origin[0] = 150;
+    xgl_alias_subdivide.value = 2;
+    xgl_flame_subdivide.value = 1;
+    allowance_frame(2048, 1, 2, 1, 1, 3 + 15 + 3 + 3);
+    xgl_flame_subdivide.value = 2;
+    allowance_frame(2048, 2, 2, 1, 1, 15 + 15 + 3 + 3);
+    /* More than can be asked is two. */
+    xgl_flame_subdivide.value = 9;
+    allowance_frame(2048, 2, 2, 1, 1, 15 + 15 + 3 + 3);
+    xgl_alias_subdivide.value = 1;
+    allowance_frame(2048, 1, 1, 1, 1, 12);
+    /* With the other models not divided, neither are flames. */
+    xgl_alias_subdivide.value = 0;
+    allowance_frame(2048, 0, 0, 0, 0, 0);
     cl_numvisedicts = 0;
     XGL_EntitiesShutdown();
 }
@@ -2818,6 +2931,7 @@ int main(void)
     test_alias_identity_fast_path();
     test_alias_state_order();
     test_alias_allowance_nearest_first();
+    test_flame_subdivision();
     test_alias_cached_mesh_equivalence();
     test_alias_pose_canceling_normals();
     test_alias_seam_canceling_normals();

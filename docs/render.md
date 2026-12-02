@@ -39,6 +39,7 @@ What each tier sets:
 | `xgl_shapegrain` | 0 | 0 | .6 | .75 | .85 |
 | `xgl_alias_subdivide` | 0 | 0 | 1 | 2 | 2 |
 | `xgl_weapon_subdivide` | 0 | 0 | 0 | 1 | 2 |
+| `xgl_flame_subdivide` | 0 | 0 | 0 | 2 | 2 |
 | `xgl_entity_triangles` | 0 | 0 | 512 | 2048 | 16384 |
 | `xgl_sprite_cells` | 2 | 4 | 8 | 12 | 16 |
 | `xgl_hudpieces` | 4 | 8 | 16 | 32 | 64 |
@@ -70,8 +71,9 @@ what limits `ultra`.
 | `xgl_shapereach` | 1.25 | How many times `xgl_detaildistance` a wall with shapes is cut out to, clamped to 1–4. Item boxes have at least 2. |
 | `xgl_shapegrain` | .6 | Judge a texture with grain, such as stone blocks, planks or plated metal, with its grain left out as well: the share of a smooth mesh's color error that the texture's pieces may then leave for its walls to be cut along shapes, clamped to 0–.95. Larger passes more textures, for more wall triangles; 0 judges none that way. |
 | `xgl_shapeshade` | 1 | Let the color of each piece of a cut wall run across it as its part of the texture does; 0 draws each piece in one color. |
-| `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand has its own setting. |
+| `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand and the flames of torches have their own settings. |
 | `xgl_weapon_subdivide` | 0 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
+| `xgl_flame_subdivide` | 0 | How many times the triangles of a torch's flame may be divided in four, 0–2, and never more than `xgl_alias_subdivide`. At 0 flames keep their original triangles; above it they are divided after every other model in view has had its share of `xgl_entity_triangles`. See [animated models](#animated-models). |
 | `xgl_alias_strips` | 4 | Fewest triangles a run of a model's triangles must have to be sent as a triangle strip; 0 sends every triangle separately. |
 | `xgl_alias_fit` | 1 | Give the corners of a model's triangles the colors that fit its skin best, worked out when a map loads; 0 gives each the texel it lands on. A change takes full effect at the next map load. See [model colors](#model-colors). |
 | `xgl_entity_triangles` | 512 | Additional alias subdivision triangles per frame, for every model but the weapon in hand, the nearest models first; original model triangles remain. |
@@ -655,12 +657,34 @@ that had some of the allowance when it was last shared out counts as half
 as far again nearer than it is, and so keeps what it has until another is
 clearly nearer; two models about as far off would otherwise change places
 with every step the viewer took, and each change shows on both. In replays
-of the three demos as many models are divided as before, 34% of those in
-range, and a model's depth changes from one frame to the next 1.6% of the
-time where it was 1.8%; without that margin it would be 2.4%. Which models
-are divided does change: gibs, a scrag's spit and flames more often; keys,
-zombies' heads and scrags less. The [view weapon](#view-weapon) is apart
-from both.
+of the three demos as many models were divided as before, 34% of those in
+range, and a model's depth changed from one frame to the next 1.6% of the
+time where it had been 1.8%; without that margin it would have been 2.4%.
+The [view weapon](#view-weapon) is apart from both.
+
+The flames of torches are apart from that order since 0.1.19. A room has
+several, mostly in view, and nearest first they took more of the allowance
+than they had: the large flames were divided 38% of the times they were in
+range, where in list order it was 24%, and scrags, armor and backpacks went
+without more often. From `medium` down a flame now keeps its original
+triangles (`xgl_flame_subdivide 0`) and takes nothing from the allowance. At
+`high` and `ultra` flames are divided as other models are, but only after
+every other model in view has had its share, however near the flame;
+among themselves they go by nearness, and keep what they have, as the
+others do. A flame is never divided more than `xgl_alias_subdivide` allows
+the others.
+
+At the default settings, in the same replays, the other models are then
+divided 37% of the times they are in range, where nearest first with the
+flames among them it was 34%: as often as in list order, but the near ones.
+Scrags are divided 63% of the time where they were 50%, and armor 57% for
+48%. Against list order, gibs, nails, grenades and a scrag's spit are
+divided more often, and a key or a zombie's head, which the list happened
+to put early, less. A model's depth changes from one frame to the next 1.0%
+of the time. The triangles drawn for models in a frame are within 1% of
+what they were: the allowance goes to other models and is not saved. With
+the model settings of `high`, the other models are divided 84% of the times
+they are in range where they were 78%.
 
 A model's drawing commands name most of its vertices several times: once
 for each strip or fan that passes through, and again where the skin has a

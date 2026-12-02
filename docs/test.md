@@ -38,7 +38,12 @@ in the list, from wherever the viewer stands and reckoned in all three
 directions; a model too large for what is left to be passed over for a
 farther one that fits; models equally far to keep their order; and every
 model that had some to keep it until another is half as near again, from
-the serial path and with a worker.
+the serial path and with a worker. The flames of torches must keep their
+own triangles, take nothing of the allowance and be fitted at no other
+depth unless their setting says otherwise; then they must come after every
+other model however near, by nearness among themselves, a flame that has
+some keeping it from another flame but not from a soldier, and be divided
+no deeper than their setting or the other models'.
 The fit tests give `xgl_aliasfit.c` made-up skins. A plain skin comes out
 plain, and a speck under a corner does not color it. A band of light
 between corners is fitted to within 2% of the least misfit there could be,
