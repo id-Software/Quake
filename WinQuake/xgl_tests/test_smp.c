@@ -64,6 +64,8 @@ void Con_SafePrintf(char *format, ...)
         strcpy(console_message, message);
 }
 
+int Q_strcasecmp(char *a, char *b) { return strcasecmp(a, b); }
+
 static void check_status(const char *mode, const char *cpus, const char *status)
 {
     assert(strstr(console_message, "XGL SMP:"));
@@ -187,6 +189,10 @@ int main(void)
     alarm(30);
     online_cpus = 1;
     XGL_SMPInit();
+    /* Nothing is taken up or said until the first update: the startup
+     * commands may yet change the mode. */
+    assert(mode_variable && !console_message[0]);
+    XGL_SMPUpdate();
     assert(mode_variable && !XGL_SMPActive() && !threads_created);
     check_status("auto", "1 online CPU", "single-threaded");
     XGL_SMPWait();
@@ -196,10 +202,28 @@ int main(void)
     test_queue();
     set_mode(-1);
     assert(!XGL_SMPActive());
+    /* "auto" is -1 spelled so that a command line can carry it. */
+    set_mode(1);
+    assert(XGL_SMPActive());
+    mode_variable->string = "auto"; mode_variable->value = 0;
+    XGL_SMPUpdate();
+    assert(!XGL_SMPActive());
+    check_status("auto", "1 online CPU", "single-threaded");
+    /* And "on" and "off", in any case, whatever number they read as. */
+    mode_variable->string = "On";
+    XGL_SMPUpdate();
+    assert(XGL_SMPActive());
+    check_status("forced on", "1 online CPU", "one preparation worker active");
+    mode_variable->string = "off"; mode_variable->value = 1;
+    XGL_SMPUpdate();
+    assert(!XGL_SMPActive());
+    check_status("forced off", "1 online CPU", "single-threaded");
+    mode_variable->string = "-1"; mode_variable->value = -1;
     XGL_SMPShutdown();
 
     online_cpus = -1;
     XGL_SMPInit();
+    XGL_SMPUpdate();
     check_status("auto", "online CPU count unavailable", "single-threaded");
     assert(!XGL_SMPActive());
     XGL_SMPShutdown();
@@ -207,6 +231,9 @@ int main(void)
     online_cpus = 2;
     creation_error = EAGAIN;
     XGL_SMPInit();
+    /* A worker is not started before the first update either. */
+    assert(!threads_created || !XGL_SMPActive());
+    XGL_SMPUpdate();
     check_status("auto", "2 online CPU", "single-threaded");
     assert(strstr(console_error, strerror(EAGAIN)));
     assert(!XGL_SMPActive());
@@ -225,6 +252,8 @@ int main(void)
     assert(!XGL_SMPActive());
 
     XGL_SMPInit();
+    assert(!XGL_SMPActive());
+    XGL_SMPUpdate();
     assert(XGL_SMPActive());
     XGL_SMPShutdown();
     alarm(0);

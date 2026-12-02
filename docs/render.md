@@ -86,7 +86,7 @@ what limits `ultra`.
 | `xgl_alias_shade` | 1 | Shade models on the CPU and submit them unlit; 0 uses native illumination. |
 | `xgl_hudpieces` | 16 | Rectangles of color a status-bar picture is drawn in, besides those its outline takes; 0 draws labelled stand-ins instead. |
 | `xgl_keepbar` | -1 | Leave an unchanged status bar in place instead of clearing and redrawing it: -1 in small windows only, 0 never, 1 whenever possible. |
-| `xgl_smp` | -1 | Worker thread for model preparation: -1 automatic, 0 off, 1 on. |
+| `xgl_smp` | -1 | Worker thread for model preparation: -1 or `auto` automatic, 0 or `off`, 1 or `on`. |
 | `xgl_profile` | 0 | 1 reports graphics timings and native call counts; 2 adds preparation and cache detail. Output goes to the terminal once per second. |
 | `_snd_mixahead` | 0.3 | Audio lookahead in seconds for XGL; an existing archived value overrides this default. |
 | `r_wateralpha` | 1 | Water opacity; values below 1 request native blending. |
@@ -754,7 +754,21 @@ far off, against 3 before.
 `xgl_smp` controls CPU preparation of vertices for animated models. The
 default (`-1`) uses a worker thread when more than one CPU is online, which
 means none on a single-processor machine. Use `0` to select the serial path
-or `1` to request the worker explicitly.
+or `1` to request the worker explicitly; `auto`, `off` and `on` mean -1, 0
+and 1, and `auto` is the one to use on a command line, where an option ends
+at a minus sign and `+xgl_smp -1` sets nothing. The mode is taken up, and
+reported in one `XGL SMP:` line, once the startup commands have all run: a
+value saved in `config.cfg` that the command line overrides is neither
+acted on nor reported.
+
+Quake saves eight of the renderer's settings in `config.cfg`: `xgl_smp`,
+`xgl_alias_subdivide`, `xgl_entity_triangles`, `xgl_sprite_cells`,
+`xgl_hudpieces`, `xgl_playercolors`, `xgl_ambient` and `xgl_maxlights`. The
+command line is applied after that file and overrides it, as does
+`+xgl_quality` for the settings a tier sets. Any of the eight that is not
+at its default and was not given on the command line is named once at
+startup, in a line beginning `XGL: saved settings in use, not the
+defaults:`.
 
 While the main thread draws the world, the worker places each model's points
 from its pose, works out their light and prepares gamma-adjusted colors. When the

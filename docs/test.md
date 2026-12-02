@@ -185,14 +185,15 @@ On Solaris, `psrinfo` lists the processors and their online state.
 ```
 
 Keep the console closed during playback and quit after each result appears.
-The last `XGL SMP:` status line in each run gives the requested mode,
+The `XGL SMP:` status line in each run gives the requested mode,
 online CPU count, and whether the worker started. Repeat each mode and
 compare median elapsed time for the same frame count. At 15 FPS the frame
 budget is 66.7 ms. Compare the same demo scenes for model pose, sampled
 colors, lighting, and drawing order.
 
 The game saves `xgl_smp` in `config.cfg`. To restore automatic selection
-after testing, enter `xgl_smp -1` at the game console. Check this on both
+after testing, enter `xgl_smp auto` at the game console or give
+`+xgl_smp auto` on the command line. Check this on both
 machines. With both CPUs online, the dual-SM61 should report one worker.
 The single-SM61 should report single-threaded rendering.
 

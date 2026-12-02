@@ -900,7 +900,11 @@ void SCR_UpdateScreen (void)
 		return;				// not initialized yet
 
 
-	XGL_SMPUpdate ();
+	if (XGL_StartupDone ())
+	{
+		XGL_NoteSavedSettings ();
+		XGL_SMPUpdate ();
+	}
 
 	//
 	// determine size of refresh window

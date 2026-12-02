@@ -89,7 +89,10 @@ is `high` with a detail allowance of 4096. The same works in the console:
 
 The tiers are first approximations and have not been timed on any machine.
 Quake saves four of a tier's settings in `config.cfg`: `xgl_alias_subdivide`,
-`xgl_entity_triangles`, `xgl_sprite_cells` and `xgl_hudpieces`. So after a
+`xgl_entity_triangles`, `xgl_sprite_cells` and `xgl_hudpieces`. Options on the
+command line are applied after `config.cfg` and override it, `+xgl_quality`
+included; a saved setting that is in use and is not the default is named in
+one `XGL: saved settings in use` line at startup. So after a
 run at another tier give `+xgl_quality` again, `medium` included, rather
 than leaving it out.
 
@@ -104,7 +107,7 @@ than leaving it out.
 | `+xgl_flame_subdivide 1` | Let the flames of torches be divided as other models are, once every other model in view has had its share of the allowance; 2 lets them be divided twice. By default, and below `high`, flames keep their original triangles. |
 | `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
 | `+xgl_alias_fit 0` | Color each corner of a model's triangles from the one skin texel it lands on. By default the corners have the colors that fit the skin best, worked out as a map loads; see [model colors](docs/render.md#model-colors). |
-| `+xgl_smp 0` | Select serial vertex preparation. The default detects multiple CPUs. Use 1 to request a helper. |
+| `+xgl_smp off` | Select serial vertex preparation. The default, `auto`, detects multiple CPUs; `on` requests a helper. 0, 1 and -1 mean off, on and auto, but a command line cannot carry -1: an option ends at a minus sign. |
 | `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
 | `+xgl_detailerror 16` | Set how much a texture or shadow must differ before it is given more triangles; larger is coarser. |
 | `+xgl_detaildensity 160` | Set how many triangles a face may have for its apparent size; 0 gives every face the same limit. |

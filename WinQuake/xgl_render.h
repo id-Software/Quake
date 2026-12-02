@@ -217,6 +217,12 @@ const byte *XGL_ShapeColors(const xgl_shape_tree_t *tree, texture_t *texture);
 /* How each of those colors runs across its node's part, for the same
  * texture; NULL when there are no colors or there was no memory. */
 const xgl_shape_shade_t *XGL_ShapeShades(const xgl_shape_tree_t *tree, texture_t *texture);
+/* xgl_rmain.c: whether the commands of startup, the saved configuration and
+ * the command line among them, have all run. */
+int XGL_StartupDone(void);
+/* Say once, in one line, which saved settings are not at their defaults
+ * and were not given on the command line. */
+void XGL_NoteSavedSettings(void);
 /* Forget every division. */
 void XGL_ShapesClear(void);
 /* How textures with grain are judged from now on: `grain` above zero is the

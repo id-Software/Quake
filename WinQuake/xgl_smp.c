@@ -107,6 +107,13 @@ void XGL_SMPUpdate(void)
     int mode, wanted, error;
     if (!xgl_smp_initialized) return;
     mode = xgl_smp.value < 0 ? -1 : xgl_smp.value > 0;
+    /* Also by name. A command-line option ends at a minus sign, so -1
+     * cannot be given there, and "auto" can. */
+    if (xgl_smp.string) {
+        if (!Q_strcasecmp(xgl_smp.string, "auto")) mode = -1;
+        else if (!Q_strcasecmp(xgl_smp.string, "on")) mode = 1;
+        else if (!Q_strcasecmp(xgl_smp.string, "off")) mode = 0;
+    }
     if (mode == xgl_smp_applied_mode) return;
     xgl_smp_applied_mode = mode;
     wanted = mode == -1 ? xgl_smp_online > 1 : mode;
@@ -135,7 +142,9 @@ void XGL_SMPInit(void)
     xgl_smp_online = sysconf(_SC_NPROCESSORS_ONLN);
     xgl_smp_applied_mode = -2;
     xgl_smp_initialized = 1;
-    XGL_SMPUpdate();
+    /* The mode is taken up, and reported, by the first XGL_SMPUpdate: the
+     * screen calls it once the startup commands have run, so that a saved
+     * setting the command line overrides is neither acted on nor reported. */
 }
 
 void XGL_SMPShutdown(void)

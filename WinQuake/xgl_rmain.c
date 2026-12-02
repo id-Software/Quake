@@ -131,6 +131,66 @@ static void XGL_Quality_f (void)
     Con_Printf("last chosen: %s; settings given since may have changed it\n", xgl_quality_last);
 }
 
+/* The settings Quake saves in config.cfg, and what each was before any
+ * configuration was read. A saved value outlasts the run it was given in,
+ * and is easily forgotten. */
+static const char *const xgl_saved_settings[] = {
+    "xgl_smp", "xgl_alias_subdivide", "xgl_entity_triangles", "xgl_sprite_cells",
+    "xgl_hudpieces", "xgl_playercolors", "xgl_ambient", "xgl_maxlights"
+};
+#define XGL_SAVED_SETTINGS ((int)(sizeof(xgl_saved_settings) / sizeof(xgl_saved_settings[0])))
+static float xgl_saved_defaults[XGL_SAVED_SETTINGS];
+static int xgl_saved_noted;
+
+static float XGL_SavedValue (const char *name)
+{
+    char *text = Cvar_VariableString((char *)name);
+    /* xgl_smp may be given by name. */
+    if (!Q_strcasecmp(text, "auto")) return -1;
+    if (!Q_strcasecmp(text, "on")) return 1;
+    if (!Q_strcasecmp(text, "off")) return 0;
+    return Q_atof(text);
+}
+
+int XGL_StartupDone (void)
+{
+    extern sizebuf_t cmd_text;
+    return host_initialized && !cmd_text.cursize;
+}
+
+/* Whether the command line gives a setting, by name or through
+ * xgl_quality, which sets `tiered` ones. */
+static int XGL_OnCommandLine (const char *name)
+{
+    int i, j, tiered;
+    tiered = 0;
+    for (j = 0; j < XGL_QUALITY_SETTINGS; ++j)
+        if (!strcmp(name, xgl_quality_settings[j])) tiered = 1;
+    for (i = 1; i < com_argc; ++i) {
+        if (!com_argv[i] || com_argv[i][0] != '+') continue;
+        if (!Q_strcasecmp(com_argv[i] + 1, (char *)name)) return 1;
+        if (tiered && !Q_strcasecmp(com_argv[i] + 1, "xgl_quality")) return 1;
+    }
+    return 0;
+}
+
+void XGL_NoteSavedSettings (void)
+{
+    char line[512];
+    int i, count;
+    if (xgl_saved_noted) return;
+    xgl_saved_noted = 1;
+    count = 0;
+    strcpy(line, "XGL: saved settings in use, not the defaults:");
+    for (i = 0; i < XGL_SAVED_SETTINGS; ++i) {
+        if (XGL_SavedValue(xgl_saved_settings[i]) == xgl_saved_defaults[i]) continue;
+        if (XGL_OnCommandLine(xgl_saved_settings[i])) continue;
+        sprintf(line + strlen(line), "%s %s %.20s", count++ ? "," : "", xgl_saved_settings[i],
+                Cvar_VariableString((char *)xgl_saved_settings[i]));
+    }
+    if (count) Con_SafePrintf("%s\n", line);
+}
+
 void R_Init (void)
 {
     XGL_ProfileInit();
@@ -164,6 +224,12 @@ void R_Init (void)
     XGL_EntitiesInit();
     R_InitParticles();
     XGL_SMPInit();
+    {
+        int i;
+        for (i = 0; i < XGL_SAVED_SETTINGS; ++i)
+            xgl_saved_defaults[i] = XGL_SavedValue(xgl_saved_settings[i]);
+        xgl_saved_noted = 0;
+    }
     Con_Printf("XGL renderer: sampled material geometry, native lighting and native UI\n");
 }
 

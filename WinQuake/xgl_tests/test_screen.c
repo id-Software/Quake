@@ -164,7 +164,10 @@ qboolean r_cache_thrash, con_initialized;
 refdef_t r_refdef;
 void Sys_Error(char *format, ...) { (void)format; abort(); }
 qboolean scr_skipupdate;
-void XGL_SMPUpdate(void) {}
+static int smp_updates, saved_notes, startup_done = 1;
+void XGL_SMPUpdate(void) { ++smp_updates; }
+int XGL_StartupDone(void) { return startup_done; }
+void XGL_NoteSavedSettings(void) { ++saved_notes; }
 void XGL_SetFrameKeep(int lines) { keep_request = lines; event('k'); }
 void XGL_BeginFrame(void)
 {
