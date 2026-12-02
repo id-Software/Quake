@@ -473,8 +473,14 @@ Most of the added triangles are the price of `xgl_shapeworth` and
 `xgl_shapedensity`: with those and `xgl_shapereach` at 1 the walks draw 2 to
 7% more wall triangles than 0.1.16 and the demos the same. A walk passes
 slowly along walls; the demos, which are recorded play, pass most of them
-at a run before they are built. Meshes are built 6 to 21% more often. None
-of this has been timed on the machine.
+at a run before they are built. Meshes are built 6 to 21% more often, and
+with more walls to cut more of them are waiting their turn at any moment:
+of the faces with shapes between 128 and 768 units off, 4 to 11% are still
+plain for want of their first cut mesh, where 1 to 3% were, and others are
+a step coarser than their distance asks until they are built again.
+`xgl_detailbuild` sets how fast that goes: at 256 the same faces wait 1 to
+4% of the time, for a third more building in each frame. None of this has
+been timed on the machine.
 
 ### Frame order
 
