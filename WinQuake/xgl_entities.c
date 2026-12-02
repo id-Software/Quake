@@ -48,10 +48,10 @@ float r_avertexnormals[XGL_VERTEX_NORMALS][3] = {
 
 static cvar_t xgl_alias_subdivide = {"xgl_alias_subdivide", "1", true, false, 0, NULL};
 /* How many times the view weapon's triangles are divided in four, 0 to 2:
- * its own setting, apart from the other models'. Subdividing it costs
- * several hundred triangles in every frame, so it keeps its original
- * triangles unless asked. */
-static cvar_t xgl_weapon_subdivide = {"xgl_weapon_subdivide", "0", false, false, 0, NULL};
+ * its own setting, apart from the other models'. Dividing it once costs
+ * 162 to 570 triangles in every frame, by the weapon. It is divided once
+ * at medium and high, twice at ultra, and not below medium. */
+static cvar_t xgl_weapon_subdivide = {"xgl_weapon_subdivide", "1", false, false, 0, NULL};
 /* How many times the triangles of a torch's flame may be divided in four, 0
  * to 2, and never more than xgl_alias_subdivide gives the other models. A
  * flame keeps its original triangles unless asked, as from medium down;

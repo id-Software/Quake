@@ -38,7 +38,7 @@ What each tier sets:
 | `xgl_shapereach` | 1 | 1 | 1.25 | 1.25 | 1.25 |
 | `xgl_shapegrain` | 0 | 0 | .6 | .75 | .85 |
 | `xgl_alias_subdivide` | 0 | 0 | 1 | 2 | 2 |
-| `xgl_weapon_subdivide` | 0 | 0 | 0 | 1 | 2 |
+| `xgl_weapon_subdivide` | 0 | 0 | 1 | 1 | 2 |
 | `xgl_flame_subdivide` | 0 | 0 | 0 | 2 | 2 |
 | `xgl_entity_triangles` | 0 | 0 | 512 | 2048 | 16384 |
 | `xgl_sprite_cells` | 2 | 4 | 8 | 12 | 16 |
@@ -72,7 +72,7 @@ what limits `ultra`.
 | `xgl_shapegrain` | .6 | Judge a texture with grain, such as stone blocks, planks or plated metal, with its grain left out as well: the share of a smooth mesh's color error that the texture's pieces may then leave for its walls to be cut along shapes, clamped to 0–.95. Larger passes more textures, for more wall triangles; 0 judges none that way. |
 | `xgl_shapeshade` | 1 | Let the color of each piece of a cut wall run across it as its part of the texture does; 0 draws each piece in one color. |
 | `xgl_alias_subdivide` | 1 | Alias subdivision depth, 0–2; distant models use less. The weapon in hand and the flames of torches have their own settings. |
-| `xgl_weapon_subdivide` | 0 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
+| `xgl_weapon_subdivide` | 1 | How many times the triangles of the weapon in hand are divided in four, 0–2. It is not held to `xgl_alias_subdivide` or `xgl_entity_triangles`, and takes nothing from that allowance. See [view weapon](#view-weapon). |
 | `xgl_flame_subdivide` | 0 | How many times the triangles of a torch's flame may be divided in four, 0–2, and never more than `xgl_alias_subdivide`. At 0 flames keep their original triangles; above it they are divided after every other model in view has had its share of `xgl_entity_triangles`. See [animated models](#animated-models). |
 | `xgl_alias_strips` | 4 | Fewest triangles a run of a model's triangles must have to be sent as a triangle strip; 0 sends every triangle separately. |
 | `xgl_alias_fit` | 1 | Give the corners of a model's triangles the colors that fit its skin best, worked out when a map loads; 0 gives each the texel it lands on. A change takes full effect at the next map load. See [model colors](#model-colors). |
@@ -589,16 +589,16 @@ that the shrunken weapon is clipped exactly where it used to be. As a side
 effect, other models closer than four units to the eye are no longer cut
 away; particles keep the four-unit limit.
 
-The weapon keeps its original triangles unless `xgl_weapon_subdivide` says
-otherwise: 1 divides each in four and 2 in sixteen, as `xgl_alias_subdivide`
+How far the weapon's triangles are divided is `xgl_weapon_subdivide`: 0
+keeps the original triangles, 1 divides each in four and 2 in sixteen, as `xgl_alias_subdivide`
 does for other models. It is a setting of its own because the weapon is in
 every frame and the cost is steady: the shareware weapons have 54 to 190
 triangles, so one division adds 162 to 570 triangles to every frame and two
 add 810 to 2,850. The weapon used to share the other models' setting and to
 be given what was left of their allowance, so at the default allowance the
 same weapon was divided in some frames and not in others, and the four
-largest never were. The `high` tier divides it once and `ultra` twice;
-`medium` and below leave it alone.
+largest never were. The `medium` and `high` tiers divide it once and `ultra` twice; `low` and
+`ultralow` leave it alone. Until 0.1.20 `medium` left it alone as well.
 
 ### Model colors
 
