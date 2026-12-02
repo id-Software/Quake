@@ -5,8 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "quakedef.h"
-#include "xgl_render.h"
+#include "../xgl_shapes.c"
 
 byte xgl_palette[768];
 
@@ -60,6 +59,20 @@ static int panel_lit(int x, int y)
     if (x >= 16 && x < 40 && y >= 12 && y < 44) return 90;
     return 30;
 }
+/* The panel alone, hardly darker than its ground: by six levels, and by
+ * three. */
+static int panel_faint(int x, int y) { return x >= 16 && x < 40 && y >= 12 && y < 44 ? 94 : 100; }
+static int panel_fainter(int x, int y) { return x >= 16 && x < 40 && y >= 12 && y < 44 ? 97 : 100; }
+/* The panel and strip with a block beside the panel, a little darker than
+ * the ground: by fourteen levels, and by eight. */
+static int panel_block(int x, int y)
+{
+    return x >= 44 && x < 60 && y >= 16 && y < 32 ? 186 : panel(x, y);
+}
+static int panel_block_faint(int x, int y)
+{
+    return x >= 44 && x < 60 && y >= 16 && y < 32 ? 192 : panel(x, y);
+}
 /* A dark band 32 texels wide, upright: its sides are the only edges. */
 static int stripe(int x, int y) { (void)y; return x >= 20 && x < 52 ? 40 : 200; }
 /* Dark below a line that climbs one texel in two, light above. */
@@ -103,7 +116,7 @@ static void check_tree(const xgl_shape_tree_t *tree)
     assert(tree->count >= 3 && (tree->count & 1) && tree->count <= 2 * XGL_SHAPE_PIECES - 1);
     assert(tree->origin[0] >= 0 && tree->origin[0] < tree->width);
     assert(tree->origin[1] >= 0 && tree->origin[1] < tree->height);
-    assert(tree->colors && !tree->steps_key);
+    assert(tree->colors && !tree->steps_key[0] && !tree->steps_key[1]);
     leaves = pairs = 0;
     for (i = 0; i < tree->count; ++i) {
         node = &tree->nodes[i];
@@ -172,6 +185,29 @@ static void test_what_has_shapes(void)
     assert(!XGL_TextureShapes(&textures[4]) && texel_calls == calls + 1);
     XGL_ShapesCount(&examined, &shaped);
     assert(examined == 5 && shaped == 1);
+    /* How faint a thing is still cut out: a panel six levels darker than
+     * its ground is, where its first cut gains a quarter of what was once
+     * asked; one of three levels is not. */
+    tree = XGL_TextureShapes(make(5, 64, 64, panel_faint));
+    assert(tree && tree->count == 5);
+    assert(near_value(tree->colors[3 * node_at(tree, 28, 28)], 94));
+    assert(!XGL_TextureShapes(make(6, 64, 64, panel_fainter)));
+    /* Once a texture is known to have shapes it is divided on, down to
+     * cuts that gain a quarter of what once ended the division: the block
+     * beside the panel is a piece of its own, apart from the ground above
+     * it, below it and to either side. A fainter one is left in the
+     * ground. */
+    tree = XGL_TextureShapes(make(5, 64, 64, panel_block));
+    assert(tree);
+    check_tree(tree);
+    assert(near_value(tree->colors[3 * node_at(tree, 50, 20)], 186));
+    assert(node_at(tree, 50, 20) == node_at(tree, 45, 17) && node_at(tree, 50, 20) == node_at(tree, 58, 30));
+    assert(node_at(tree, 50, 20) != node_at(tree, 50, 40) && node_at(tree, 50, 20) != node_at(tree, 50, 4));
+    assert(node_at(tree, 50, 20) != node_at(tree, 42, 20) && node_at(tree, 50, 20) != node_at(tree, 62, 20));
+    tree = XGL_TextureShapes(make(6, 64, 64, panel_block_faint));
+    assert(tree);
+    assert(node_at(tree, 50, 20) == node_at(tree, 50, 40) || node_at(tree, 50, 20) == node_at(tree, 62, 20) ||
+           node_at(tree, 50, 20) == node_at(tree, 42, 20));
     XGL_ShapesClear();
     XGL_ShapesCount(&examined, &shaped);
     assert(examined == 0 && shaped == 0);
@@ -279,6 +315,222 @@ static void test_animated_frames(void)
     first->anim_next = first; first->anim_total = 1; first->alternate_anims = plain;
     assert(!XGL_TextureShapes(first) && !XGL_TextureShapes(plain));
     assert(!XGL_ShapeColors(NULL, plain));
+    XGL_ShapesClear();
+}
+
+/* How a part's color runs across it. The panel's tone climbs two levels a
+ * texel from left to right, on a flat ground, and the strip's climbs
+ * faintly along its length. Then the same shapes with the tone falling
+ * down the panel instead: another frame. */
+static int panel_ramp(int x, int y)
+{
+    if (y >= 52 && y < 56) return 150 + x * 12 / 64;
+    if (x >= 16 && x < 40 && y >= 12 && y < 44) return 40 + 2 * (x - 16);
+    return 200;
+}
+static int panel_ramp_down(int x, int y)
+{
+    if (y >= 52 && y < 56) return 150;
+    if (x >= 16 && x < 40 && y >= 12 && y < 44) return 104 - 2 * (y - 12);
+    return 200;
+}
+/* A small block on a flat ground, its tone climbing across it: of nine
+ * texels, and of twelve. */
+static int block_nine(int x, int y) { return x >= 5 && x < 8 && y >= 5 && y < 8 ? 180 + 30 * (x - 5) : 40; }
+static int block_twelve(int x, int y) { return x >= 5 && x < 8 && y >= 5 && y < 9 ? 180 + 10 * (x - 5) : 40; }
+
+/* Every node's run worked out afresh from the picture, the plain way: the
+ * plane nearest the texels the node holds, each texel spread a quarter of
+ * a square texel wider than a point, or no run for fewer than twelve; and
+ * the columns and rows the node lies between. Each of red, green and blue
+ * has its own. */
+static void check_shades(const xgl_shape_tree_t *tree, const xgl_shape_shade_t *shades,
+                         int (*picture)(int, int))
+{
+    static double sums[2 * XGL_SHAPE_PIECES][15];
+    static int box[2 * XGL_SHAPE_PIECES][4];
+    const xgl_shape_node_t *node;
+    const byte *rgb;
+    double *m, s, t, mean_s, mean_t, ss, st, tt, sc, tc, det, along, down;
+    int x, y, index, i, k;
+    memset(sums, 0, sizeof(sums));
+    for (i = 0; i < 2 * XGL_SHAPE_PIECES; ++i) {
+        box[i][0] = box[i][2] = 1 << 20; box[i][1] = box[i][3] = -1;
+    }
+    for (y = 0; y < tree->height; ++y)
+        for (x = 0; x < tree->width; ++x) {
+            /* The texel at x, y of the division is that many from its
+             * origin in the picture. */
+            rgb = xgl_palette + 3 * picture((x + tree->origin[0]) % tree->width,
+                                            (y + tree->origin[1]) % tree->height);
+            s = x + .5; t = y + .5;
+            for (index = 0;;) {
+                m = sums[index];
+                m[0] += 1; m[1] += s; m[2] += t; m[3] += s * s; m[4] += s * t; m[5] += t * t;
+                for (k = 0; k < 3; ++k) {
+                    m[6 + 3 * k] += rgb[k]; m[7 + 3 * k] += rgb[k] * s; m[8 + 3 * k] += rgb[k] * t;
+                }
+                if (x < box[index][0]) box[index][0] = x;
+                if (x > box[index][1]) box[index][1] = x;
+                if (y < box[index][2]) box[index][2] = y;
+                if (y > box[index][3]) box[index][3] = y;
+                node = &tree->nodes[index];
+                if (node->child[0] < 0) break;
+                index = node->child[XGL_ShapeTexelSide(node, x, y)];
+            }
+        }
+    for (i = 0; i < tree->count; ++i) {
+        m = sums[i];
+        mean_s = mean_t = ss = st = tt = det = 0;
+        if (m[0] >= 12) {
+            mean_s = m[1] / m[0]; mean_t = m[2] / m[0];
+            ss = m[3] - m[1] * mean_s + .25 * m[0];
+            st = m[4] - m[1] * mean_t;
+            tt = m[5] - m[2] * mean_t + .25 * m[0];
+            det = ss * tt - st * st;
+            assert(det > 0);
+            /* The run goes as far as the node's first and last column and row. */
+            assert(shades[i].low[0] == box[i][0] && shades[i].high[0] == box[i][1] + 1);
+            assert(shades[i].low[1] == box[i][2] && shades[i].high[1] == box[i][3] + 1);
+        }
+        assert(fabs(shades[i].center[0] - mean_s) < .001 && fabs(shades[i].center[1] - mean_t) < .001);
+        for (k = 0; k < 3; ++k) {
+            along = down = 0;
+            if (m[0] >= 12) {
+                sc = m[7 + 3 * k] - m[6 + 3 * k] * mean_s; tc = m[8 + 3 * k] - m[6 + 3 * k] * mean_t;
+                along = (sc * tt - tc * st) / det;
+                down = (tc * ss - sc * st) / det;
+            }
+            assert(fabs(shades[i].along[k] - along) < .001 + .001 * fabs(along));
+            assert(fabs(shades[i].down[k] - down) < .001 + .001 * fabs(down));
+        }
+    }
+}
+
+static void test_shades(void)
+{
+    xgl_shape_tree_t *tree;
+    const xgl_shape_shade_t *shades, *other;
+    texture_t *first, *second, *small;
+    float value, worst;
+    int x, y, node, steep, i, runs;
+    XGL_ShapesClear();
+    first = make(0, 64, 64, panel_ramp);
+    tree = XGL_TextureShapes(first);
+    assert(tree);
+    check_tree(tree);
+    shades = XGL_ShapeShades(tree, first);
+    assert(shades && shades == tree->shades);
+    check_shades(tree, shades, panel_ramp);
+    /* The ground is flat: no run. */
+    node = node_at(tree, 4, 4);
+    assert(shades[node].along[0] == 0 && shades[node].down[0] == 0);
+    /* The panel is in bands, each climbing nearly two levels a texel
+     * across and none down: with the color at its middle, a band's run
+     * gives every texel of it to within two levels, where the color alone
+     * is five or six out at its sides. */
+    worst = 0; steep = 0;
+    for (y = 12; y < 44; ++y)
+        for (x = 16; x < 40; ++x) {
+            node = node_at(tree, x, y);
+            assert(shades[node].along[0] > 1.7f && shades[node].along[0] < 2 && shades[node].down[0] == 0);
+            assert(shades[node].along[1] == shades[node].along[0] && shades[node].along[2] == shades[node].along[0]);
+            value = tree->colors[3 * node] +
+                    shades[node].along[0] * (((x - tree->origin[0]) & 63) + .5f - shades[node].center[0]);
+            assert(fabs(value - panel_ramp(x, y)) <= 2);
+            if (abs(tree->colors[3 * node] - panel_ramp(x, y)) > worst)
+                worst = (float)abs(tree->colors[3 * node] - panel_ramp(x, y));
+            ++steep;
+        }
+    assert(steep == 24 * 32 && worst >= 5);
+    /* Another frame laid over the division has runs of its own: down the
+     * panel, not across. Worked out once. */
+    second = make(1, 64, 64, panel_ramp_down);
+    first->anim_total = second->anim_total = 2;
+    first->anim_next = second; second->anim_next = first;
+    tree = XGL_TextureShapes(first);
+    assert(tree && XGL_TextureShapes(second) == tree);
+    assert(XGL_ShapeShades(tree, first) == tree->shades);
+    other = XGL_ShapeShades(tree, second);
+    assert(other && other != tree->shades && XGL_ShapeShades(tree, second) == other);
+    check_shades(tree, other, panel_ramp_down);
+    check_shades(tree, tree->shades, panel_ramp);
+    node = node_at(tree, 20, 20);
+    assert(other[node].down[0] < -1.9f && other[node].down[0] > -2.01f && fabs(other[node].along[0]) < .001f);
+    /* A frame of another size cannot be laid over it; nor anything over
+     * no division. */
+    small = make(2, 32, 32, flat);
+    assert(!XGL_ShapeShades(tree, small) && !XGL_ShapeShades(NULL, first));
+    /* A part of fewer than twelve texels has no run, however its tone
+     * climbs: there is too little to tell by. One of twelve has. */
+    XGL_ShapesClear();
+    tree = XGL_TextureShapes(make(3, 16, 16, block_nine));
+    assert(tree);
+    shades = XGL_ShapeShades(tree, &textures[3]);
+    check_shades(tree, shades, block_nine);
+    node = node_at(tree, 6, 6);
+    assert(node_at(tree, 5, 5) == node && node_at(tree, 7, 7) == node && node_at(tree, 8, 6) != node);
+    assert(shades[node].along[0] == 0 && shades[node].down[0] == 0 && shades[node].center[0] == 0);
+    tree = XGL_TextureShapes(make(4, 16, 16, block_twelve));
+    assert(tree);
+    shades = XGL_ShapeShades(tree, &textures[4]);
+    check_shades(tree, shades, block_twelve);
+    node = node_at(tree, 6, 6);
+    assert(node_at(tree, 5, 5) == node && node_at(tree, 7, 8) == node && node_at(tree, 8, 6) != node);
+    assert(shades[node].along[0] > 6.5f && shades[node].along[0] < 8 && shades[node].down[0] == 0);
+    /* The pictures of the other tests: whatever the division, its runs
+     * are those of its texels. */
+    XGL_ShapesClear();
+    runs = 0;
+    for (i = 0; i < 4; ++i) {
+        static int (*const pictures[4])(int, int) = {panel, slope, ramp, stripe};
+        tree = XGL_TextureShapes(make(i, 64, 64, pictures[i]));
+        if (!tree) continue;
+        ++runs;
+        check_shades(tree, XGL_ShapeShades(tree, &textures[i]), pictures[i]);
+    }
+    assert(runs >= 3);
+    /* Tilted cuts that pass through the middles of texels, where a hair
+     * decides the side a texel is on: every texel is still counted on the
+     * side it is judged to be, in every row. One cut each, the picture's
+     * grain on either side. */
+    {
+        static xgl_shape_tree_t one;
+        static xgl_shape_node_t cut[3];
+        static xgl_shape_shade_t runs_of[3];
+        static const float slopes[6][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}, {.6f, .8f}, {-.28f, .96f}};
+        int j, m;
+        memset(&one, 0, sizeof(one));
+        memset(cut, 0, sizeof(cut));
+        one.width = one.height = 64; one.area = 4096; one.count = 3; one.nodes = cut;
+        cut[0].child[0] = 1; cut[0].child[1] = 2;
+        cut[1].child[0] = cut[1].child[1] = cut[2].child[0] = cut[2].child[1] = -1;
+        make(0, 64, 64, noise);
+        for (j = 0; j < 6; ++j)
+            for (m = -40; m <= 100; m += 3) {
+                cut[0].a = slopes[j][0] * (j < 4 ? (float)sqrt(.5) : 1);
+                cut[0].b = slopes[j][1] * (j < 4 ? (float)sqrt(.5) : 1);
+                /* Through the middle of the texel at column m of the top row. */
+                cut[0].d = cut[0].a * (m + .5f) + cut[0].b * .5f;
+                assert(XGL_ShapeColorNodes(&one, images[0].texels, NULL, runs_of));
+                check_shades(&one, runs_of, noise);
+            }
+    }
+    /* In colors: as the panel's index climbs its red climbs, its green
+     * falls half as fast and its blue stays. Each has its own run. */
+    XGL_ShapesClear();
+    for (i = 0; i < 256; ++i) {
+        xgl_palette[3 * i] = (byte)i; xgl_palette[3 * i + 1] = (byte)(200 - i / 2); xgl_palette[3 * i + 2] = 90;
+    }
+    tree = XGL_TextureShapes(make(0, 64, 64, panel_ramp));
+    assert(tree);
+    shades = XGL_ShapeShades(tree, &textures[0]);
+    check_shades(tree, shades, panel_ramp);
+    node = node_at(tree, 20, 20);
+    assert(shades[node].along[0] > 1.5f && shades[node].along[1] < -.7f && shades[node].along[1] > -1.1f);
+    assert(shades[node].along[2] == 0);
+    for (i = 0; i < 256; ++i)
+        xgl_palette[3 * i] = xgl_palette[3 * i + 1] = xgl_palette[3 * i + 2] = (byte)i;
     XGL_ShapesClear();
 }
 
@@ -429,13 +681,99 @@ static int node_under(const xgl_shape_tree_t *tree, int most, int x, int y)
     }
 }
 
-/* A step of detail shows like details all or none: it ends where a run of
- * cuts worth about the same ends, never among them. */
-static void test_steps_keep_like_details(void)
+/* The same light with its bars hardly lighter than the ground: they do not
+ * stand out. */
+static int bars_faint(int x, int y)
+{
+    if (y >= 50 && y < 54) return 200;
+    if (y >= 8 && y < 40 && x >= 4 && x < 56 && (x - 4) % 12 < 4) return 58;
+    return 40;
+}
+/* Bars, and the gaps between them, each of a width of its own. */
+static int bars_unlike(int x, int y)
+{
+    if (y >= 50 && y < 54) return 120;
+    if (y >= 8 && y < 40 && ((x >= 3 && x < 5) || (x >= 11 && x < 15) ||
+                              (x >= 25 && x < 32) || x >= 50)) return 220;
+    return 40;
+}
+/* Three bars of one tone and, between them, two of another. */
+static int bars_two_tones(int x, int y)
+{
+    if (y >= 50 && y < 54) return 120;
+    if (y >= 8 && y < 40 && x >= 4 && x < 56 && (x - 4) % 12 < 4)
+        return ((x - 4) / 12) & 1 ? 160 : 220;
+    return 40;
+}
+/* Five dots of nine texels. */
+static int dots(int x, int y)
+{
+    if (y >= 50 && y < 54) return 120;
+    if (y >= 20 && y < 23 && x >= 4 && x < 56 && (x - 4) % 12 < 3) return 220;
+    return 40;
+}
+/* On a texture 128 square, five squares of 25 texels: enough texels, but
+ * each a seven-hundredth part of the repeat. */
+static int specks(int x, int y)
+{
+    if (y >= 100 && y < 108) return 120;
+    if (y >= 40 && y < 45 && x >= 8 && x < 112 && (x - 8) % 24 < 5) return 220;
+    return 40;
+}
+/* Two panels alike, each over a third of the repeat, with dark borders
+ * each of a width of its own. */
+static int halves(int x, int y)
+{
+    if (y >= 57 && y < 61) return 120;
+    if (y >= 2 && y < 54 && ((x >= 2 && x < 29) || (x >= 35 && x < 62))) return 220;
+    return 40;
+}
+
+/* How many of the texels at `x`, in row `y`, are in pieces of about the
+ * level `level` when a step that pays for so many pieces has made its
+ * cuts: each such piece is a detail the step shows on its own. */
+static int details_shown(const xgl_shape_tree_t *tree, int pieces, const int *x, int count, int y, int level)
+{
+    int i, shown;
+    shown = 0;
+    for (i = 0; i < count; ++i)
+        if (abs(tree->colors[3 * node_under(tree, 2 * tree->cuts[pieces], x[i], y)] - level) <= 3) ++shown;
+    return shown;
+}
+
+/* A picture with no matched pieces: every step makes just the cuts its
+ * pieces pay for, and so shows the `count` details at `x` one after
+ * another. */
+static void assert_steps_plain(int size, int (*picture)(int, int), const int *x, int count, int y, int level)
 {
     xgl_shape_tree_t *tree;
-    float gain[XGL_SHAPE_PIECES], least, rest;
-    int i, k, pieces, cuts, shown, total, all_shown, none_shown, between;
+    int pieces, total, shown, between;
+    XGL_ShapesClear();
+    tree = XGL_TextureShapes(make(0, size, size, picture));
+    assert(tree);
+    check_tree(tree);
+    total = (tree->count - 1) / 2;
+    between = 0;
+    for (pieces = 1; pieces <= XGL_SHAPE_PIECES; ++pieces) {
+        assert(tree->cuts[pieces] == (pieces - 1 < total ? pieces - 1 : total));
+        shown = details_shown(tree, pieces, x, count, y, level);
+        if (shown > 0 && shown < count) ++between;
+    }
+    assert(between >= 2);
+}
+
+/* A step of detail shows matched pieces all or none: so many of one thing,
+ * of one size and color, that stand out from what is around them. It ends
+ * before the cuts that take them out or after, never among them. Nothing
+ * else holds a step back: pieces that only cost about the same to cut out
+ * come one after another. */
+static void test_steps_keep_matched_pieces(void)
+{
+    static const int five[5] = {6, 18, 30, 42, 54}, light[3] = {6, 30, 54}, dim[2] = {18, 42};
+    static const int unlike[4] = {3, 12, 28, 56}, dot[5] = {5, 17, 29, 41, 53};
+    static const int speck[5] = {10, 34, 58, 82, 106}, half[2] = {16, 48};
+    xgl_shape_tree_t *tree;
+    int i, pieces, cuts, shown, total, all_shown, none_shown, between, first, second, apart;
     XGL_ShapesClear();
     tree = XGL_TextureShapes(make(0, 64, 64, bars));
     assert(tree);
@@ -445,25 +783,14 @@ static void test_steps_keep_like_details(void)
     for (i = 0; i < 5; ++i) assert(near_value(tree->colors[3 * node_at(tree, 6 + 12 * i, 20)], 220));
     assert(near_value(tree->colors[3 * node_at(tree, 12, 20)], 40));
     assert(tree->cuts[0] == 0 && tree->cuts[1] == 0 && tree->cuts[XGL_SHAPE_PIECES] == total);
-    memset(gain, 0, sizeof(gain));
-    for (i = 0; i < tree->count; ++i)
-        if (tree->nodes[i].child[0] > 0) gain[(tree->nodes[i].child[0] - 1) / 2] = tree->nodes[i].gain;
     all_shown = none_shown = between = 0;
     for (pieces = 1; pieces <= XGL_SHAPE_PIECES; ++pieces) {
         cuts = tree->cuts[pieces];
         /* More pieces paid for, no fewer cuts; never more than twice the
-         * pieces; and what is made is worth clearly more than what is not. */
+         * pieces. */
         assert(cuts >= tree->cuts[pieces - 1] && cuts <= total && cuts + 1 <= 2 * pieces);
-        least = 1e30f; rest = 0;
-        for (k = 0; k < total; ++k) {
-            if (k < cuts) { if (gain[k] < least) least = gain[k]; }
-            else if (gain[k] > rest) rest = gain[k];
-        }
-        if (cuts && cuts < total) assert(least >= 1.5f * rest);
         /* The bars: all of them pieces of their own, or none. */
-        shown = 0;
-        for (i = 0; i < 5; ++i)
-            if (abs(tree->colors[3 * node_under(tree, 2 * cuts, 6 + 12 * i, 20)] - 220) <= 3) ++shown;
+        shown = details_shown(tree, pieces, five, 5, 20, 220);
         assert(shown == 0 || shown == 5);
         if (shown) ++all_shown; else ++none_shown;
         /* A count of pieces that would have stopped among the bars. */
@@ -474,7 +801,201 @@ static void test_steps_keep_like_details(void)
     }
     /* Both happen, and stopping by the count alone would have parted them. */
     assert(all_shown > 0 && none_shown > 0 && between >= 2);
+    /* The strip below the bars is no part of the set and does not wait for
+     * them: the step that pays for two pieces cuts it off. */
+    assert(tree->cuts[2] == 1);
+
+    /* Two sets in one picture are each kept whole, and neither waits for
+     * the other. */
     XGL_ShapesClear();
+    tree = XGL_TextureShapes(make(0, 64, 64, bars_two_tones));
+    assert(tree);
+    apart = 0;
+    for (pieces = 1; pieces <= XGL_SHAPE_PIECES; ++pieces) {
+        first = details_shown(tree, pieces, light, 3, 20, 220);
+        second = details_shown(tree, pieces, dim, 2, 20, 160);
+        assert((first == 0 || first == 3) && (second == 0 || second == 2));
+        if ((first != 0) != (second != 0)) ++apart;
+    }
+    assert(apart > 0);
+
+    /* Not matched, and so cut out one after another: bars that do not
+     * stand out; bars and gaps of different widths; dots of too few
+     * texels; squares too small a part of their texture; and panels so
+     * large that they are the picture and not details of it. */
+    assert_steps_plain(64, bars_faint, five, 5, 20, 58);
+    assert_steps_plain(64, bars_unlike, unlike, 4, 20, 220);
+    assert_steps_plain(64, dots, dot, 5, 21, 220);
+    assert_steps_plain(128, specks, speck, 5, 42, 220);
+    XGL_ShapesClear();
+    tree = XGL_TextureShapes(make(0, 64, 64, halves));
+    assert(tree);
+    total = (tree->count - 1) / 2;
+    for (pieces = 1; pieces <= XGL_SHAPE_PIECES; ++pieces)
+        assert(tree->cuts[pieces] == (pieces - 1 < total ? pieces - 1 : total));
+    (void)half;
+    XGL_ShapesClear();
+}
+
+/* The rule itself, on parts set down by hand as the examination leaves
+ * them: which are matched, and which numbers of cuts would part a set. A
+ * part is given by the columns and rows that bound it, its texels, its
+ * level of gray, and the first of the two parts it is cut into, or -1. */
+static void set_part(int index, int x0, int y0, int x1, int y1, int n, int level, int child, int paired)
+{
+    xgl_shape_part_t *part = &xgl_shape.part[index];
+    memset(part, 0, sizeof(*part));
+    part->x0 = x0; part->x1 = x1; part->y0 = y0; part->y1 = y1; part->n = n;
+    part->color[0] = part->color[1] = part->color[2] = (byte)level;
+    part->child[0] = (short)child; part->child[1] = (short)(child < 0 ? -1 : child + 1);
+    part->paired = (byte)paired;
+}
+
+/* A ground of level 40 on a repeat `size` square, with three bars cut off
+ * it one after another, each from what the cut before left: parts 1, 3 and
+ * 5 are the bars, 2, 4 and 6 what is left, and a last cut divides that. */
+static void set_bars(int size)
+{
+    int i;
+    xgl_shape.width = xgl_shape.height = size;
+    xgl_shape.count = 9;
+    set_part(0, 0, 0, size, size, size * size, 40, 1, 0);
+    for (i = 0; i < 4; ++i) {
+        set_part(1 + 2 * i, 4 + 12 * i, 8, 8 + 12 * i, 24, 64, 220, -1, 0);
+        set_part(2 + 2 * i, 8 + 12 * i, 0, size, size, size * (size - 8 - 12 * i), 40, i < 3 ? 3 + 2 * i : -1, 0);
+    }
+    /* The last cut makes no bar: two parts of the ground. */
+    xgl_shape.part[7].color[0] = xgl_shape.part[7].color[1] = xgl_shape.part[7].color[2] = 40;
+}
+
+/* What XGL_ShapeMatched says of the parts as they stand, as a number: bit
+ * k set when k cuts would part a set. */
+static int parted_by(void)
+{
+    byte parted[XGL_SHAPE_PIECES];
+    int k, bits;
+    memset(parted, 7, sizeof(parted));
+    XGL_ShapeMatched(parted);
+    bits = 0;
+    for (k = 0; k < XGL_SHAPE_PIECES; ++k) {
+        assert(parted[k] <= 1);
+        if (parted[k]) { assert(k < 30); bits |= 1 << k; }
+    }
+    return bits;
+}
+
+static void test_matched_parts(void)
+{
+    static xgl_shape_tree_t tree;
+    static byte parted[XGL_SHAPE_PIECES];
+    xgl_shape_part_t *bar;
+    int i, k;
+    /* Three bars alike: one cut shows one of them and two cuts two, and
+     * either would part them. Three cuts show all three. */
+    set_bars(64);
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar = &xgl_shape.part[5];
+    /* The third bar is no match for the others, and a step may end before
+     * it, when: it has too few texels to be a thing of its own: */
+    set_bars(32);
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->n = 12;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->n = 11;
+    assert(parted_by() == 1 << 1);
+    /* it is too small a part of the repeat, one part in 250 of it: */
+    set_bars(64);
+    bar->n = 17;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->n = 16;
+    assert(parted_by() == 1 << 1);
+    /* it is a third of the repeat or more, a part of the picture and no
+     * detail of it: */
+    set_bars(64);
+    bar->n = 1365;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->n = 1366;
+    assert(parted_by() == 1 << 1);
+    /* it is wider or taller than they are, by more than an eighth or a
+     * texel: */
+    set_bars(64);
+    bar->x1 = bar->x0 + 5;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->x1 = bar->x0 + 6;
+    assert(parted_by() == 1 << 1);
+    set_bars(64);
+    bar->y1 = bar->y0 + 18;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->y1 = bar->y0 + 19;
+    assert(parted_by() == 1 << 1);
+    /* or it is of another color, by more than twenty levels in any of
+     * red, green and blue. */
+    set_bars(64);
+    bar->color[0] = bar->color[1] = bar->color[2] = 240;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    bar->color[2] = 241;
+    assert(parted_by() == 1 << 1);
+    /* None of the bars is matched when they do not stand out from what
+     * they were cut from: by 24 levels in some one of the three. */
+    set_bars(64);
+    for (i = 1; i <= 5; i += 2)
+        xgl_shape.part[i].color[0] = xgl_shape.part[i].color[1] = xgl_shape.part[i].color[2] = 63;
+    assert(parted_by() == 0);
+    for (i = 1; i <= 5; i += 2) xgl_shape.part[i].color[1] = 64;
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    /* A part inside another like it is that one seen again, not a second
+     * of the kind: the second bar is cut in two, and the part of it that
+     * is like the first bar does not have to be shown with it. */
+    set_bars(64);
+    xgl_shape.count = 7;
+    set_part(3, 16, 8, 20, 24, 64, 200, 5, 0);
+    set_part(4, 20, 0, 64, 64, 2816, 40, -1, 0);
+    set_part(5, 16, 8, 20, 24, 56, 240, -1, 0);
+    set_part(6, 16, 8, 20, 24, 8, 60, -1, 0);
+    assert(parted_by() == 1 << 1);
+    /* A band's two cuts are made together or not at all: with the first
+     * of them paid for and not the second, neither is made, and the part
+     * the first would cut off is not shown. */
+    set_bars(64);
+    xgl_shape.count = 7;
+    set_part(2, 8, 0, 64, 64, 3584, 40, 3, 1);
+    set_part(4, 20, 0, 64, 64, 2816, 40, 5, 0);
+    set_part(5, 20, 0, 24, 64, 256, 40, -1, 0);
+    set_part(6, 24, 0, 64, 64, 2560, 40, -1, 0);
+    assert(parted_by() == ((1 << 1) | (1 << 2)));
+    xgl_shape.part[2].paired = 0;
+    assert(parted_by() == 1 << 1);
+
+    /* Where a step ends, given what would part a set: at the number of
+     * cuts, among those that part none, nearest what its pieces pay for
+     * as a proportion, and never at more than twice the pieces. Here are
+     * ten cuts, and a set that three to seven of them would part. */
+    memset(&tree, 0, sizeof(tree));
+    tree.count = 21;
+    memset(parted, 0, sizeof(parted));
+    for (k = 3; k <= 7; ++k) parted[k] = 1;
+    XGL_ShapeRuns(&tree, parted);
+    assert(tree.cuts[0] == 0 && tree.cuts[1] == 0 && tree.cuts[2] == 1 && tree.cuts[3] == 2);
+    /* Four and five pieces are nearer three than nine. Six are nearer
+     * nine: the step makes eight cuts and shows the set whole. */
+    assert(tree.cuts[4] == 2 && tree.cuts[5] == 2 && tree.cuts[6] == 8 && tree.cuts[8] == 8);
+    assert(tree.cuts[9] == 8 && tree.cuts[10] == 9 && tree.cuts[11] == 10 && tree.cuts[XGL_SHAPE_PIECES] == 10);
+    /* With one to six parting it, three pieces would be nearer eight than
+     * one, but eight is more than twice three: the step makes no cut. */
+    memset(parted, 0, sizeof(parted));
+    for (k = 1; k <= 6; ++k) parted[k] = 1;
+    XGL_ShapeRuns(&tree, parted);
+    assert(tree.cuts[2] == 0 && tree.cuts[3] == 0 && tree.cuts[4] == 7 && tree.cuts[8] == 7);
+    /* The last number of cuts is every cut there is, and a step may always
+     * end there. */
+    memset(parted, 1, sizeof(parted));
+    XGL_ShapeRuns(&tree, parted);
+    assert(tree.cuts[5] == 0 && tree.cuts[6] == 10 && tree.cuts[XGL_SHAPE_PIECES] == 10);
+    /* A division of more cuts than a repeat may have pieces for. */
+    tree.count = 2 * XGL_SHAPE_PIECES + 21;
+    memset(parted, 0, sizeof(parted));
+    XGL_ShapeRuns(&tree, parted);
+    assert(tree.cuts[XGL_SHAPE_PIECES] == XGL_SHAPE_PIECES - 1 && tree.cuts[7] == 6);
 }
 
 /* A round lamp with a hard edge, on a dark ground with a strip below it. */
@@ -505,6 +1026,18 @@ static int corner_cuts(const xgl_shape_tree_t *tree)
     for (i = 0; i < tree->count; ++i) {
         node = &tree->nodes[i];
         if (node->child[0] >= 0 && (node->flags & XGL_SHAPE_AXIS) == 2 && fabs(node->a) == 1 && fabs(node->b) == 1) ++corners;
+    }
+    return corners;
+}
+
+/* Those of them that run as the line x + y does. */
+static int corner_cuts_falling(const xgl_shape_tree_t *tree)
+{
+    const xgl_shape_node_t *node;
+    int i, corners = 0;
+    for (i = 0; i < tree->count; ++i) {
+        node = &tree->nodes[i];
+        if (node->child[0] >= 0 && (node->flags & XGL_SHAPE_AXIS) == 2 && fabs(node->a) == 1 && node->b == node->a) ++corners;
     }
     return corners;
 }
@@ -543,11 +1076,13 @@ static void test_corner_cuts(void)
     assert(near_value(tree->colors[3 * node_at(tree, 0, 0)], 230) && near_value(tree->colors[3 * node_at(tree, 11, 11)], 230));
     assert(near_value(tree->colors[3 * node_at(tree, 12, 5)], 40) && near_value(tree->colors[3 * node_at(tree, 5, 12)], 40));
     /* The vein is a clear edge all along, but what lies beyond it is grain
-     * like the rest: no corner of one color. */
+     * like the rest: no corner of one color, and no cut along the vein.
+     * (Among the blocks of the grain itself, divided as far as it goes, a
+     * corner of half a dozen texels may be cut off the other way.) */
     tree = XGL_TextureShapes(make(2, 64, 64, vein));
     assert(tree);
     check_tree(tree);
-    assert(!corner_cuts(tree));
+    assert(!corner_cuts_falling(tree) && corner_cuts(tree) <= 1);
     /* Too faint an edge to be sure of. */
     tree = XGL_TextureShapes(make(3, 64, 64, lamp_dim));
     assert(tree);
@@ -572,6 +1107,31 @@ static float triangle_area(const float *a, const float *b, const float *c)
     return (float)fabs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) * .5f;
 }
 
+/* How much of a piece lies past a line across one axis: above `at` when
+ * `above` is set, below it otherwise. */
+static float area_beyond(const xgl_shape_piece_t *piece, int axis, float at, int above)
+{
+    float out[2 * XGL_SHAPE_CORNERS][2], da, db, f, sum;
+    const float *a, *b;
+    int i, n;
+    n = 0;
+    for (i = 0; i < piece->count; ++i) {
+        a = piece->corner[i]; b = piece->corner[(i + 1) % piece->count];
+        da = above ? a[axis] - at : at - a[axis];
+        db = above ? b[axis] - at : at - b[axis];
+        if (da >= 0) { out[n][0] = a[0]; out[n][1] = a[1]; ++n; }
+        if ((da > 0 && db < 0) || (da < 0 && db > 0)) {
+            f = da / (da - db);
+            out[n][0] = a[0] + f * (b[0] - a[0]); out[n][1] = a[1] + f * (b[1] - a[1]);
+            ++n;
+        }
+    }
+    sum = 0;
+    for (i = 0; i < n; ++i)
+        sum += out[i][0] * out[(i + 1) % n][1] - out[(i + 1) % n][0] * out[i][1];
+    return (float)fabs(sum) * .5f;
+}
+
 /* Cut a face and check what every cut face must satisfy; with a picture,
  * also that each piece has the picture's color at its middle, which holds
  * when every cut is made. Returns the number of pieces, or what the cutter
@@ -581,9 +1141,10 @@ static int check_cut(const xgl_shape_tree_t *tree, const xgl_shape_terms_t *term
                      float (*st)[2], int count, float longest, int (*picture)(int, int))
 {
     const xgl_shape_piece_t *piece, *other;
-    float area, face_area, low[2], high[2], dx, dy, length, along, across, fan;
+    const xgl_shape_node_t *node;
+    float area, face_area, low[2], high[2], dx, dy, length, along, across, fan, size, whole;
     const float *a, *b, *q;
-    int pieces, p, o, i, j, k, triangles, x, y;
+    int pieces, p, o, i, j, k, triangles, x, y, index, made;
     pieces = XGL_ShapeCutFace(tree, terms, st, count, longest);
     if (pieces <= 0) {
         assert(!XGL_ShapePiece(0, &cut_pieces[0]));
@@ -628,6 +1189,36 @@ static int check_cut(const xgl_shape_tree_t *tree, const xgl_shape_terms_t *term
                 if (piece->corner[i][k] > dy) dy = piece->corner[i][k];
             }
             assert(dy - dx <= longest + .01f);
+        }
+        /* Where the repeat it lies in begins: a whole number of repeats
+         * from the division's origin, and the piece within one repeat
+         * from there, but for a sliver of the next too small to be a
+         * piece of its own: under six square texels. Along an axis on
+         * which it runs across every repeat instead, the origin itself. */
+        assert(!(piece->across & ~3));
+        for (k = 0; k < 2; ++k) {
+            size = (float)(k ? tree->height : tree->width);
+            whole = (piece->begin[k] - tree->origin[k]) / size;
+            assert(whole == (float)floor(whole));
+            if (piece->across & (1 << k)) { assert(piece->begin[k] == tree->origin[k]); continue; }
+            assert(area_beyond(piece, k, piece->begin[k], 0) < 6.01f);
+            assert(area_beyond(piece, k, piece->begin[k] + size, 1) < 6.01f);
+            assert(piece->middle[k] > piece->begin[k] && piece->middle[k] < piece->begin[k] + size);
+        }
+        /* Counted from there, its middle is in the part of the division
+         * it is said to be; and it runs across the repeats along just the
+         * axes that no cut above that part is made on. (A part too thin
+         * to see is not cut off, so then the cuts above tell nothing.) */
+        if (!(terms->thin > 0)) {
+            made = 0;
+            for (index = 0; index != piece->node;) {
+                node = &tree->nodes[index];
+                assert(node->child[0] >= 0);
+                made |= (node->flags & XGL_SHAPE_AXIS) == 2 ? 3 : 1 << (node->flags & XGL_SHAPE_AXIS);
+                index = node->child[node->a * (piece->middle[0] - piece->begin[0]) +
+                                    node->b * (piece->middle[1] - piece->begin[1]) >= node->d];
+            }
+            assert(piece->across == (~made & 3));
         }
         /* Its color is that of the texture where it lies. */
         if (picture) {
@@ -676,22 +1267,30 @@ static void test_cut_faces(void)
 {
     xgl_shape_tree_t *tree;
     xgl_shape_terms_t all, terms;
-    float st[8][2];
-    int pieces, cuts, fewer, i;
+    float st[8][2], low, high;
+    int pieces, cuts, fewer, i, j, k, wide, elsewhere;
     XGL_ShapesClear();
     tree = XGL_TextureShapes(make(0, 64, 64, panel));
     assert(tree);
     all.most = 2 * (XGL_SHAPE_PIECES - 1); all.worth = 0; all.thin = 0;
-    /* Every cut of the division, and the pieces they make of one repeat. */
+    /* Every cut of the division, and the pieces they make of one repeat:
+     * the repeat that begins at the division's origin. */
     cuts = XGL_ShapeCuts(tree, &all);
     assert(cuts == (tree->count - 1) / 2);
     set_square(st, (float)tree->origin[0], (float)tree->origin[1], 64);
     assert(check_cut(tree, &all, st, 4, 128, panel) == cuts + 1);
+    for (i = 0; i <= cuts; ++i)
+        assert(cut_pieces[i].begin[0] == tree->origin[0] && cut_pieces[i].begin[1] == tree->origin[1]);
     /* Four repeats and a bit, set anywhere and across the texture's own
-     * borders: the same shapes, each in its place. */
+     * borders: the same shapes, each in its place, and most of them in
+     * other repeats than that one. */
     set_square(st, -37, 9, 150);
     pieces = check_cut(tree, &all, st, 4, 128, panel);
     assert(pieces > 2 * (cuts + 1));
+    elsewhere = 0;
+    for (i = 0; i < pieces; ++i)
+        elsewhere += cut_pieces[i].begin[0] != tree->origin[0] || cut_pieces[i].begin[1] != tree->origin[1];
+    assert(elsewhere > pieces / 2);
     /* Along an axis on which it has not been cut, a piece runs across the
      * repeats: the strip is one piece the width of the face. Halved where
      * it is longer than asked. */
@@ -700,6 +1299,18 @@ static void test_cut_faces(void)
     set_square(st, 0, 0, 256);
     fewer = check_cut(tree, &terms, st, 4, 256, NULL);
     assert(fewer > 0 && fewer < 4 * 4 * 3);
+    wide = 0;
+    for (i = 0; i < fewer; ++i)
+        for (k = 0; k < 2; ++k) {
+            low = high = cut_pieces[i].corner[0][k];
+            for (j = 1; j < cut_pieces[i].count; ++j) {
+                if (cut_pieces[i].corner[j][k] < low) low = cut_pieces[i].corner[j][k];
+                if (cut_pieces[i].corner[j][k] > high) high = cut_pieces[i].corner[j][k];
+            }
+            if (cut_pieces[i].across & (1 << k)) wide += high - low > 255;
+            else assert(high - low <= 64.01f);
+        }
+    assert(wide > 0);
     assert(check_cut(tree, &terms, st, 4, 64, NULL) > fewer);
     /* A face with a corner along one of its sides, as maps have them, and
      * one that is no rectangle. */
@@ -739,10 +1350,12 @@ static void test_cut_faces(void)
     assert(check_cut(tree, &all, st, 4, 128, panel) == -1);
     set_square(st, 0, 0, 128);
     assert(XGL_ShapeCutFace(tree, &all, st, 2, 128) == -1);
-    /* Slopes: pieces with tilted sides share their corners as well. */
+    /* Slopes: pieces with tilted sides share their corners as well. (A
+     * slope is followed in many pieces: a face much larger than this
+     * would have too many for one mesh.) */
     tree = XGL_TextureShapes(make(2, 64, 64, slope));
     assert(tree);
-    set_square(st, -20, -30, 200);
+    set_square(st, -20, -30, 140);
     assert(check_cut(tree, &all, st, 4, 128, NULL) > 4);
     st[0][0] = 3; st[0][1] = 7; st[1][0] = 190; st[1][1] = 40; st[2][0] = 150; st[2][1] = 170;
     st[3][0] = 20; st[3][1] = 120;
@@ -758,8 +1371,10 @@ int main(void)
     test_what_has_shapes();
     test_bands_origin_and_slopes();
     test_animated_frames();
+    test_shades();
     test_small_textures();
-    test_steps_keep_like_details();
+    test_steps_keep_matched_pieces();
+    test_matched_parts();
     test_corner_cuts();
     test_cut_faces();
     puts("XGL texture shape contracts passed");

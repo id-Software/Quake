@@ -137,7 +137,7 @@ $(TEST_BUILD_DIR)/test_texture: xgl_tests/test_texture.c xgl_texture.c $(HEADERS
 
 $(TEST_BUILD_DIR)/test_shapes: xgl_tests/test_shapes.c xgl_shapes.c $(HEADERS)
 	@mkdir -p $(TEST_BUILD_DIR)
-	$(HOST_CC) $(HOST_CFLAGS) -DXGLQUAKE -I. -o $@ xgl_tests/test_shapes.c xgl_shapes.c -lm
+	$(HOST_CC) $(HOST_CFLAGS) -DXGLQUAKE -I. -o $@ xgl_tests/test_shapes.c -lm
 
 $(TEST_BUILD_DIR)/test_mesh: xgl_tests/test_mesh.c xgl_mesh.c $(HEADERS)
 	@mkdir -p $(TEST_BUILD_DIR)

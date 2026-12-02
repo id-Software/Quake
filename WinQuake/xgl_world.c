@@ -160,6 +160,9 @@ static xgl_surface_cache_t *xgl_surfaces;
 static model_t *xgl_cached_world;
 static size_t xgl_cache_bytes;
 static int xgl_surface_count, xgl_detail_used, xgl_detail_built, xgl_evict_hand;
+/* The same two counts for the faces of boxes cut along shapes, which have
+ * allowances of their own: see XGL_SHAPED_BOXES. */
+static int xgl_box_used, xgl_box_built;
 /* Frame before which a full cache is not searched again for room for an
  * illuminated copy: the search visits every face. */
 static int xgl_lit_retry;
@@ -174,7 +177,7 @@ static mleaf_t *xgl_pvs_leaf;
 static int xgl_pvs_novis;
 /* The settings the cached meshes were built with. */
 static float xgl_cache_step, xgl_cache_error, xgl_cache_face, xgl_cache_edge, xgl_cache_density;
-static float xgl_cache_shapes;
+static float xgl_cache_shapes, xgl_cache_worth, xgl_cache_pieces, xgl_cache_shade;
 /* The wall cut along shapes whose turn it is to be made coarser, and the
  * frame its turn began in. */
 static int xgl_coarsen_frame = -1;
@@ -218,6 +221,17 @@ cvar_t xgl_detailface = {"xgl_detailface", "192", false, false, 0, NULL};
 cvar_t xgl_detailedge = {"xgl_detailedge", "16", false, false, 0, NULL};
 cvar_t xgl_detaildensity = {"xgl_detaildensity", "160", false, false, 0, NULL};
 cvar_t xgl_shapes = {"xgl_shapes", "1", false, false, 0, NULL};
+/* What a cut along a texture's shapes must gain, as a share of what the
+ * detail settings ask of an ordinary split: smaller makes more cuts. */
+cvar_t xgl_shapeworth = {"xgl_shapeworth", ".5", false, false, 0, NULL};
+/* How many times the pieces xgl_detaildensity pays for at its distance a
+ * wall cut along shapes is given, and how many times xgl_detaildistance it
+ * is cut out to. */
+cvar_t xgl_shapedensity = {"xgl_shapedensity", "2", false, false, 0, NULL};
+cvar_t xgl_shapereach = {"xgl_shapereach", "1.25", false, false, 0, NULL};
+/* Whether a piece's color runs across it as its part of the texture does,
+ * or, at 0, each piece is of one color. */
+cvar_t xgl_shapeshade = {"xgl_shapeshade", "1", false, false, 0, NULL};
 
 void XGL_SurfaceLightSamples(msurface_t *, const float *, byte[MAXLIGHTMAPS]);
 void XGL_LightSamplesAt(msurface_t *, float, float, byte[MAXLIGHTMAPS]);
@@ -1080,6 +1094,25 @@ static float XGL_Setting (float value, float low, float high)
  * squared distance. */
 #define XGL_SHAPE_KEEP .5f
 #define XGL_SHAPE_KEEP_RANGE 1.41421356f
+/* A piece's vertices record its node and, times this, the ways it runs
+ * across every repeat. A division has fewer nodes than this. */
+#define XGL_SHAPE_NODE_CODES 256
+/* The two kinds of thing cut along shapes: the map's walls, its doors and
+ * platforms among them, and the models loaded from files of their own,
+ * which are the boxes of health and ammunition. A box is small and there
+ * are few of them, but it is what the player looks for. It has at least
+ * this many times the pieces for its distance, and this many times the
+ * detail range, whatever the walls have. Its faces are built from an
+ * allowance of their own, this share of the walls', so that they do not
+ * wait behind the walls of the room; and drawn from one of their own, this
+ * share of the walls', so that they are not left plain when the walls have
+ * spent theirs. */
+#define XGL_SHAPED_WALLS 0
+#define XGL_SHAPED_BOXES 1
+#define XGL_BOX_DENSITY 4.0f
+#define XGL_BOX_REACH 2.0f
+#define XGL_BOX_BUILD .5f
+#define XGL_BOX_TRIANGLES .25f
 
 /* The pieces a repeat of the texture may have at each step: steps, so that
  * faces a little nearer or farther agree. Past the most pieces a division
@@ -1099,8 +1132,31 @@ static xgl_shape_tree_t *XGL_SurfaceShapes (const msurface_t *surface)
     return XGL_TextureShapes(surface->texinfo->texture);
 }
 
+/* Which kind a model's faces are. */
+static int XGL_ShapedKind (const model_t *model)
+{
+    return xgl_cached_world && model->surfaces != xgl_cached_world->surfaces ?
+        XGL_SHAPED_BOXES : XGL_SHAPED_WALLS;
+}
+
+/* How many times the detail range one of a kind is cut along shapes out
+ * to. */
+static float XGL_ShapeReach (int kind)
+{
+    float reach = XGL_Setting(xgl_shapereach.value, 1, 4);
+    return kind == XGL_SHAPED_BOXES && reach < XGL_BOX_REACH ? XGL_BOX_REACH : reach;
+}
+
+/* The triangle density its pieces are counted from. */
+static float XGL_ShapeDensity (int kind)
+{
+    float times = XGL_Setting(xgl_shapedensity.value, 1, 16);
+    if (kind == XGL_SHAPED_BOXES && times < XGL_BOX_DENSITY) times = XGL_BOX_DENSITY;
+    return xgl_detaildensity.value * times;
+}
+
 /* What a step of detail asks of a cut. */
-static void XGL_ShapeTerms (const xgl_shape_tree_t *tree, int step, xgl_shape_terms_t *terms)
+static void XGL_ShapeTerms (const xgl_shape_tree_t *tree, int step, int kind, xgl_shape_terms_t *terms)
 {
     float threshold, edge, distance, nearness;
     int level;
@@ -1112,7 +1168,7 @@ static void XGL_ShapeTerms (const xgl_shape_tree_t *tree, int step, xgl_shape_te
      * wall in range is as if at the viewer's feet. */
     distance = 0;
     if (xgl_detaildensity.value > 0)
-        distance = (float)tree->area * xgl_detaildensity.value /
+        distance = (float)tree->area * XGL_ShapeDensity(kind) /
                    (XGL_SHAPE_PER_PIECE * XGL_SHAPE_STEP_MIDDLE * level) - 64;
     if (distance < 0) distance = 0;
     /* A cut must be worth what the ordinary builder asks of a split: a step
@@ -1126,7 +1182,8 @@ static void XGL_ShapeTerms (const xgl_shape_tree_t *tree, int step, xgl_shape_te
     nearness = (distance + 64) / (XGL_SHAPE_PIXEL_DISTANCE * XGL_SHAPE_PIXEL_DISTANCE);
     if (nearness < XGL_SHAPE_NEAR) nearness = XGL_SHAPE_NEAR;
     if (nearness > 1) nearness = 1;
-    terms->worth = .375f * edge * edge * threshold * threshold * XGL_SHAPE_PIECE_COST * nearness;
+    terms->worth = .375f * edge * edge * threshold * threshold * XGL_SHAPE_PIECE_COST * nearness *
+                   XGL_Setting(xgl_shapeworth.value, .0625f, 4);
     /* A small texture's cuts gained what they did among few texels: they
      * are weighed as the same picture's at full size would be. Whether a
      * part is wide enough to see is a matter of pixels, whatever the size. */
@@ -1138,21 +1195,22 @@ static void XGL_ShapeTerms (const xgl_shape_tree_t *tree, int step, xgl_shape_te
  * makes every cut an earlier one does, so two that make as many make the
  * same. A wall is then not built again for a step that would not change it,
  * and step zero stands for every step that leaves the plain mesh. */
-static const byte *XGL_ShapeSteps (xgl_shape_tree_t *tree)
+static const byte *XGL_ShapeSteps (xgl_shape_tree_t *tree, int kind)
 {
     xgl_shape_terms_t terms;
+    byte *steps = tree->steps[kind];
     int i, cuts, previous;
-    if (tree->steps_key == xgl_shape_key) return tree->steps;
-    tree->steps[0] = 0;
+    if (tree->steps_key[kind] == xgl_shape_key) return steps;
+    steps[0] = 0;
     previous = 0;
     for (i = 1; i < XGL_SHAPE_STEPS; ++i) {
-        XGL_ShapeTerms(tree, i, &terms);
+        XGL_ShapeTerms(tree, i, kind, &terms);
         cuts = XGL_ShapeCuts(tree, &terms);
-        tree->steps[i] = cuts == previous ? tree->steps[i - 1] : (byte)i;
+        steps[i] = cuts == previous ? steps[i - 1] : (byte)i;
         previous = cuts;
     }
-    tree->steps_key = xgl_shape_key;
-    return tree->steps;
+    tree->steps_key[kind] = xgl_shape_key;
+    return steps;
 }
 
 /* The step of detail a wall of this texture has at a squared distance: the
@@ -1160,24 +1218,24 @@ static const byte *XGL_ShapeSteps (xgl_shape_tree_t *tree)
  * A repeat of a small texture gets what one of XGL_SHAPE_FULL texels a side
  * would: a sign or the face of a box has as much to show as a panel. Zero
  * when its plain mesh shows all it can be given there. */
-static int XGL_ShapeStep (xgl_shape_tree_t *tree, float distance_squared)
+static int XGL_ShapeStep (xgl_shape_tree_t *tree, float distance_squared, int kind)
 {
     float pieces;
     int step;
     step = XGL_SHAPE_STEPS - 1;
     if (xgl_detaildensity.value > 0) {
-        pieces = (float)tree->area * xgl_detaildensity.value /
+        pieces = (float)tree->area * XGL_ShapeDensity(kind) /
                  ((distance_squared + 64) * XGL_SHAPE_PER_PIECE);
         for (step = 0; step + 1 < XGL_SHAPE_STEPS && xgl_shape_levels[step + 1] <= pieces; ++step) {}
     }
-    return XGL_ShapeSteps(tree)[step];
+    return XGL_ShapeSteps(tree, kind)[step];
 }
 
 /* That step for a wall; -1 for one not cut along shapes. */
 static int XGL_SurfaceShapeStep (const msurface_t *surface, float distance_squared)
 {
     xgl_shape_tree_t *tree = XGL_SurfaceShapes(surface);
-    return tree ? XGL_ShapeStep(tree, distance_squared) : -1;
+    return tree ? XGL_ShapeStep(tree, distance_squared, XGL_SHAPED_WALLS) : -1;
 }
 
 /* Whether a face has a mesh cut along shapes. */
@@ -1197,13 +1255,13 @@ static int XGL_SurfaceWasCut (const xgl_surface_cache_t *cache)
  * but a wall that was cut when last asked, `kept`, stays cut, at the lowest
  * step that cuts its texture, until it is well beyond where it would first
  * be cut. */
-static int XGL_KeptShapeStep (xgl_shape_tree_t *tree, float distance_squared, int kept)
+static int XGL_KeptShapeStep (xgl_shape_tree_t *tree, float distance_squared, int kept, int kind)
 {
     const byte *steps;
     int need, i;
-    need = XGL_ShapeStep(tree, distance_squared);
-    if (need || !kept || !XGL_ShapeStep(tree, distance_squared * XGL_SHAPE_KEEP)) return need;
-    steps = XGL_ShapeSteps(tree);
+    need = XGL_ShapeStep(tree, distance_squared, kind);
+    if (need || !kept || !XGL_ShapeStep(tree, distance_squared * XGL_SHAPE_KEEP, kind)) return need;
+    steps = XGL_ShapeSteps(tree, kind);
     for (i = 1; i < XGL_SHAPE_STEPS; ++i) if (steps[i]) return steps[i];
     return 0;
 }
@@ -1215,9 +1273,11 @@ static float XGL_DetailRange (const xgl_surface_cache_t *cache)
     return XGL_SurfaceWasCut(cache) ? xgl_detaildistance.value * XGL_SHAPE_KEEP_RANGE : xgl_detaildistance.value;
 }
 
-/* A scratch vertex of a piece. Its recorded coordinates are the piece's
- * middle, and in place of a spacing it records which node of the division
- * the piece is: the piece takes its color from that. */
+/* A scratch vertex of a piece. Its recorded coordinates are where it is in
+ * the division, in texels from the beginning of the repeat its piece lies
+ * in, and in place of a spacing it records which node of the division the
+ * piece is and which ways the piece runs across every repeat: from those
+ * it has its color, see XGL_ShapeMaterial. */
 static int XGL_ShapeVertex (msurface_t *surface, const float *where, const float *anchor,
                             const float *map, const xgl_shape_piece_t *piece)
 {
@@ -1229,8 +1289,8 @@ static int XGL_ShapeVertex (msurface_t *surface, const float *where, const float
         vertex->position[j] = anchor[j] + (where[0] - anchor[3]) * map[j] +
                               (where[1] - anchor[4]) * map[3 + j];
     XGL_LightSamplesAt(surface, where[0], where[1], vertex->samples);
-    vertex->st[0] = piece->middle[0]; vertex->st[1] = piece->middle[1];
-    vertex->spacing = -(float)(piece->node + 1);
+    vertex->st[0] = where[0] - piece->begin[0]; vertex->st[1] = where[1] - piece->begin[1];
+    vertex->spacing = -(float)(piece->node + 1 + XGL_SHAPE_NODE_CODES * piece->across);
     return xgl_build.vertex_count++;
 }
 
@@ -1286,12 +1346,13 @@ static int XGL_BuildShapes (model_t *model, msurface_t *surface, float longest, 
     xgl_shape_terms_t terms;
     vec3_t points[XGL_MESH_POLYGON], first, second;
     float st[XGL_MESH_POLYGON][2], anchor[5], map[6], e1[2], e2[2], determinant, best;
-    int i, j, k, count, bi, bj, pieces, asked, built;
+    int i, j, k, count, bi, bj, pieces, asked, built, kind;
     xgl_build.shape_fit = -1;
     tree = XGL_SurfaceShapes(surface);
     count = surface->numedges;
     if (!tree || count < 3 || count > XGL_MESH_POLYGON) return 0;
-    steps = XGL_ShapeSteps(tree);
+    kind = XGL_ShapedKind(model);
+    steps = XGL_ShapeSteps(tree, kind);
     for (i = 0; i < count; ++i) {
         XGL_SurfacePoint(model, surface, i, points[i]);
         for (j = 0; j < 2; ++j)
@@ -1320,7 +1381,7 @@ static int XGL_BuildShapes (model_t *model, msurface_t *surface, float longest, 
     /* Too much for one mesh: the next step down that cuts less. A step
      * that cuts nothing this face shows ends it: no lower one will. */
     for (; step > 0; step = steps[step - 1]) {
-        XGL_ShapeTerms(tree, step, &terms);
+        XGL_ShapeTerms(tree, step, kind, &terms);
         pieces = XGL_ShapeCutFace(tree, &terms, st, count, longest);
         if (!pieces) break;
         if (pieces > 0 && XGL_ShapeEmit(surface, pieces, anchor, map)) {
@@ -1460,7 +1521,8 @@ static void XGL_TryBuildDetail (model_t *model, msurface_t *surface,
                                 xgl_surface_cache_t *cache, int want, int shape_step)
 {
     xgl_surface_mesh_t mesh;
-    int built, built_triangles, limit, most, larger, change, coarser;
+    float allowed;
+    int built, built_triangles, limit, most, larger, change, coarser, *count;
     /* Build somewhat ahead of the present need, to rebuild less often. */
     most = limit = (int)XGL_Setting(xgl_detailface.value, 4, XGL_MESH_TRIANGLES);
     if (xgl_detaildensity.value > 0 && want + want / 2 < limit) limit = want + want / 2;
@@ -1500,13 +1562,21 @@ static void XGL_TryBuildDetail (model_t *model, msurface_t *surface,
         if (cache->detail_attempted && !larger &&
             !(cache->detail_retry && r_framecount >= cache->detail_retry)) return;
     }
-    if (xgl_detailbuild.value > 0 && xgl_detail_built >= xgl_detailbuild.value) return;
+    /* What has been built this frame, and how much may be: for a face of a
+     * box cut along shapes, the boxes' own. */
+    count = &xgl_detail_built;
+    allowed = xgl_detailbuild.value;
+    if (shape_step > 0 && XGL_ShapedKind(model) == XGL_SHAPED_BOXES) {
+        count = &xgl_box_built;
+        allowed *= XGL_BOX_BUILD;
+    }
+    if (xgl_detailbuild.value > 0 && *count >= allowed) return;
     cache->detail_attempted = 1;
     cache->detail_retry = 0;
     memset(&mesh, 0, sizeof(mesh));
     built = XGL_BuildSurfaceMesh(model, surface, &mesh, limit, shape_step);
     built_triangles = built > 0 ? mesh.count / 3 : 0;
-    xgl_detail_built += built_triangles > XGL_DETAIL_ATTEMPT ? built_triangles : XGL_DETAIL_ATTEMPT;
+    *count += built_triangles > XGL_DETAIL_ATTEMPT ? built_triangles : XGL_DETAIL_ATTEMPT;
     if (built < 0) {
         /* No memory: whatever mesh the face has stays in use. */
         cache->detail_retry = r_framecount + XGL_DETAIL_RETRY_FRAMES;
@@ -1783,20 +1853,52 @@ static void XGL_SurfaceWillChange(xgl_surface_mesh_t *mesh)
     mesh->queued_frame = -1;
 }
 
+/* The color of a vertex of a piece: the color the division gives the
+ * piece's node, and with a run, that color as it runs across the node's
+ * part of the texture to where the vertex is. A piece that runs across
+ * every repeat of the texture along one way has no run that way: the
+ * texture repeats and a run cannot. A piece may reach past its node's
+ * part: over a part beside it too thin to cut off, as the line of mortar
+ * beside a brick is, where the run goes on, and by a sliver of its
+ * neighbor, whose corner may lie anywhere. The run goes on this many
+ * texels past the part and no farther. */
+#define XGL_SHAPE_RUN_PAST 2.0f
+static void XGL_ShapeMaterial (const byte *color, const xgl_shape_shade_t *shade,
+                               const float *where, int across, byte *material)
+{
+    float run[2], value;
+    int c, k;
+    if (!shade) {
+        memcpy(material, color, 3);
+        return;
+    }
+    for (k = 0; k < 2; ++k) {
+        value = where[k];
+        if (value < shade->low[k] - XGL_SHAPE_RUN_PAST) value = shade->low[k] - XGL_SHAPE_RUN_PAST;
+        if (value > shade->high[k] + XGL_SHAPE_RUN_PAST) value = shade->high[k] + XGL_SHAPE_RUN_PAST;
+        run[k] = across & (1 << k) ? 0 : value - shade->center[k];
+    }
+    for (c = 0; c < 3; ++c) {
+        value = color[c] + shade->along[c] * run[0] + shade->down[c] * run[1] + .5f;
+        material[c] = (byte)(value < 0 ? 0 : (value > 255 ? 255 : value));
+    }
+}
+
 /* Filtered texture colors are sampled once per distinct vertex, over the
  * spacing of the vertices around it, and kept as bytes; later light, style
  * and gamma changes never touch the texture again. The pieces of a wall cut
  * along its texture's shapes are not sampled: each has the color the
  * division gives its node in this texture, which for an animated texture
- * is the frame now showing. */
+ * is the frame now showing, and how that color runs across it. */
 static void XGL_SampleMeshMaterials (xgl_surface_mesh_t *mesh, const msurface_t *surface,
                                      texture_t *texture, unsigned int texture_revision)
 {
     xgl_cached_vertex_t *vertex;
     const xgl_shape_tree_t *tree;
+    const xgl_shape_shade_t *shades;
     const byte *colors;
     int i, node, looked;
-    tree = NULL; colors = NULL; looked = 0;
+    tree = NULL; colors = NULL; shades = NULL; looked = 0;
     for (i = 0, vertex = mesh->data; i < mesh->unique; ++i, ++vertex) {
         if ((i & 255) == 255) XGL_AudioUpdate();
         vertex->material[0] = vertex->material[1] = vertex->material[2] = 128;
@@ -1805,11 +1907,18 @@ static void XGL_SampleMeshMaterials (xgl_surface_mesh_t *mesh, const msurface_t 
                 looked = 1;
                 tree = XGL_SurfaceShapes(surface);
                 colors = XGL_ShapeColors(tree, texture);
+                if (colors && xgl_shapeshade.value) shades = XGL_ShapeShades(tree, texture);
             }
             node = (int)(-vertex->spacing) - 1;
-            if (colors && node < tree->count) memcpy(vertex->material, colors + 3 * node, 3);
-            /* The division is not to be had: the piece's middle, then. */
-            else XGL_SampleTextureBox(texture->gl_texturenum, vertex->st[0], vertex->st[1], 2, vertex->material);
+            if (colors && node % XGL_SHAPE_NODE_CODES < tree->count)
+                XGL_ShapeMaterial(colors + 3 * (node % XGL_SHAPE_NODE_CODES),
+                                  shades ? shades + node % XGL_SHAPE_NODE_CODES : NULL,
+                                  vertex->st, node / XGL_SHAPE_NODE_CODES, vertex->material);
+            /* The division's colors are not to be had: the texture where
+             * the vertex is, then. */
+            else XGL_SampleTextureBox(texture->gl_texturenum,
+                                      vertex->st[0] + (tree ? tree->origin[0] : 0),
+                                      vertex->st[1] + (tree ? tree->origin[1] : 0), 2, vertex->material);
             continue;
         }
         XGL_SampleTextureBox(texture->gl_texturenum, vertex->st[0], vertex->st[1],
@@ -2184,7 +2293,10 @@ static int XGL_BuildSettingsChanged (void)
            xgl_cache_face != xgl_detailface.value ||
            xgl_cache_edge != xgl_detailedge.value ||
            xgl_cache_density != xgl_detaildensity.value ||
-           xgl_cache_shapes != xgl_shapes.value;
+           xgl_cache_shapes != xgl_shapes.value ||
+           xgl_cache_worth != xgl_shapeworth.value ||
+           xgl_cache_pieces != xgl_shapedensity.value ||
+           xgl_cache_shade != xgl_shapeshade.value;
 }
 
 /* Which faces make up each wall: those in one plane, facing one way, with
@@ -2282,6 +2394,9 @@ static void XGL_WorldSetup (void)
     xgl_cache_edge = xgl_detailedge.value;
     xgl_cache_density = xgl_detaildensity.value;
     xgl_cache_shapes = xgl_shapes.value;
+    xgl_cache_worth = xgl_shapeworth.value;
+    xgl_cache_pieces = xgl_shapedensity.value;
+    xgl_cache_shade = xgl_shapeshade.value;
     /* The steps of detail worked out for the old settings no longer hold. */
     ++xgl_shape_key;
     if (!xgl_cached_world || xgl_cached_world->numsurfaces <= 0) return;
@@ -2356,7 +2471,7 @@ static int XGL_WallStep (int index, xgl_shape_tree_t *tree)
         distance = DotProduct(delta, delta);
         if (nearest < 0 || distance < nearest) nearest = distance;
     }
-    wall->wall_step = (short)XGL_KeptShapeStep(tree, nearest, wall->wall_step > 0);
+    wall->wall_step = (short)XGL_KeptShapeStep(tree, nearest, wall->wall_step > 0, XGL_SHAPED_WALLS);
     wall->wall_frame = r_framecount;
     return wall->wall_step;
 }
@@ -2377,7 +2492,7 @@ static int XGL_ConsiderDetail (int index, int shown)
     xgl_shape_tree_t *tree;
     msurface_t *surface;
     vec3_t delta;
-    float distance, range;
+    float distance, range, reach;
     int bucket;
     cache = xgl_surfaces + index;
     surface = cl.worldmodel->surfaces + index;
@@ -2394,7 +2509,15 @@ static int XGL_ConsiderDetail (int index, int shown)
     VectorSubtract(cache->center, r_origin, delta);
     distance = DotProduct(delta, delta);
     range = XGL_DetailRange(cache) + cache->radius;
-    if (distance >= range * range) return 0;
+    if (distance >= range * range) {
+        /* Out of range, but for a wall cut along shapes, which has a
+         * longer one. Only a face in the ring between is asked which it
+         * is. */
+        reach = XGL_ShapeReach(XGL_SHAPED_WALLS);
+        if (!(reach > 1)) return 0;
+        range = XGL_DetailRange(cache) * reach + cache->radius;
+        if (distance >= range * range || !XGL_SurfaceShapes(surface)) return 0;
+    }
     if (surface->flags & SURF_DRAWTURB) {
         /* Water in range always uses its finer grid, outside the wall
          * allowance: the ripple that needs it fades with distance, so
@@ -2585,8 +2708,8 @@ static void XGL_DrawSurface (model_t *model, msurface_t *surface, entity_t *enti
     xgl_shape_tree_t *tree;
     texture_t *texture;
     vec3_t a, b, c, center, forward, right, up, worldcenter, delta;
-    float distance, ds, dt, spacing, allowance;
-    int index, i, j, axis, lit, detail, special, step;
+    float distance, ds, dt, spacing, allowance, range;
+    int index, i, j, axis, lit, detail, special, step, kind, *used;
     texture = XGL_SurfaceTexture(surface->texinfo->texture, entity);
     if (!texture || !texture->width || !texture->height) return;
     special = (surface->flags & (SURF_DRAWSKY | SURF_DRAWTURB)) != 0;
@@ -2623,26 +2746,40 @@ static void XGL_DrawSurface (model_t *model, msurface_t *surface, entity_t *enti
             } else VectorCopy(center, worldcenter);
             VectorSubtract(worldcenter, r_origin, delta);
             distance = DotProduct(delta, delta);
-            detail = xgl_detaildistance.value > 0 && distance < XGL_DetailRange(cache) * XGL_DetailRange(cache);
+            kind = XGL_ShapedKind(model);
+            range = XGL_DetailRange(cache);
+            tree = NULL;
+            detail = xgl_detaildistance.value > 0 && distance < range * range;
+            if (!detail && xgl_detaildistance.value > 0) {
+                /* One cut along shapes is considered from farther off: only
+                 * a face in the ring between is asked whether it is one. */
+                range *= XGL_ShapeReach(kind);
+                detail = distance < range * range && (tree = XGL_SurfaceShapes(surface)) != NULL;
+            } else if (detail) tree = XGL_SurfaceShapes(surface);
             step = -1;
             allowance = xgl_detailtris.value;
+            used = &xgl_detail_used;
             if (detail) {
                 cache->detail_want = XGL_DetailWant(cache->area, distance);
                 /* One cut along shapes is taken however small, as a wall's
                  * faces are, and may run as far over the allowance. Each
                  * face is a wall to itself. */
-                tree = XGL_SurfaceShapes(surface);
-                step = tree ? XGL_KeptShapeStep(tree, distance, cache->wall_step > 0) : -1;
+                step = tree ? XGL_KeptShapeStep(tree, distance, cache->wall_step > 0, kind) : -1;
                 cache->wall_step = (short)(step > 0 ? step : 0);
-                if (step > 0) allowance *= XGL_SHAPE_OVER;
+                if (step > 0 && kind == XGL_SHAPED_BOXES) {
+                    /* A box's faces neither wait for what the walls left
+                     * nor take from it. */
+                    allowance *= XGL_BOX_TRIANGLES;
+                    used = &xgl_box_used;
+                } else if (step > 0) allowance *= XGL_SHAPE_OVER;
                 else if (!step || cache->detail_want < XGL_DETAIL_WANT_MIN) detail = 0;
             }
-            if (detail && xgl_detail_used < allowance)
+            if (detail && *used < allowance)
                 XGL_TryBuildDetail(model, surface, cache, cache->detail_want, step);
             if (detail && cache->detail.vertices &&
-                xgl_detail_used + cache->detail.count / 3 <= allowance) {
+                *used + cache->detail.count / 3 <= allowance) {
                 mesh = &cache->detail;
-                xgl_detail_used += mesh->count / 3;
+                *used += mesh->count / 3;
             }
         }
         if (mesh == &cache->detail) {
@@ -2846,6 +2983,7 @@ void XGL_DrawWorld (void)
     double start;
     if (XGL_BuildSettingsChanged()) XGL_WorldSetup();
     xgl_detail_used = xgl_detail_built = 0;
+    xgl_box_used = xgl_box_built = 0;
     xgl_water_count = 0;
     xgl_world_count = xgl_hidden_count = 0;
     currententity = &r_worldentity;

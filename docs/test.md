@@ -53,12 +53,26 @@ The shape tests examine made-up textures: which have shapes and which do
 not, bands, sloping edges, where a repeat begins, and the frames of an
 animated texture. A sign 32 texels square must be divided cut for cut as
 the same picture at twice the size is, and grain, a swell and a glow must
-have no shapes at any size. Of five like bars every step must show all or
-none. A round lamp must have its four corners cut off at 45
+have no shapes at any size. A block a little darker than its ground must
+be cut out as a piece of its own and a fainter one left in. Of five like
+bars every step must show all or none, and two sets in one picture each be
+kept whole, while bars that do not stand out, or differ in width, or are
+too small or too large to be details, are cut out one after another. That
+rule is also tried on parts set down by hand: each condition for a match at
+the value that just passes and the one that just fails, a part inside
+another like it, a band whose two cuts are made together or not at all,
+and where a step ends among numbers of cuts that would part a set. How a
+part's color runs across it is compared, for every part of every division
+made, with the plane nearest its texels found the long way, in each of red,
+green and blue; a part of eleven texels must have no run and one of twelve
+must; and tilted cuts that pass through the middles of texels must count
+every texel on the side it is judged to be. A round lamp must have its four corners cut off at 45
 degrees, and a square lamp, a vein across grain and a lamp too dim to be
 sure of must have none. They cut faces along the result and check that the pieces
 cover the face exactly, have the texture's colors, and share every corner
-that lies along a side. The world tests then draw such walls: their colors
+that lies along a side; that each piece says which repeat of the texture it
+lies in, or that it runs across them all, and lies in the part of the
+division it names. The world tests then draw such walls: their colors
 and baked light, the steps of detail by distance, and the limits; a wall of
 a small texture cut from as far as one of the same picture at full size; a
 face too small to be allowed any ordinary triangle cut like the rest of its
@@ -69,7 +83,16 @@ changes no other; a face with no cut mesh built before any other; a cut
 wall, and a box drawn as an entity, kept cut a margin beyond where it would
 first be cut, and beyond the range of detail, then plain at once with its
 cut mesh kept for when it is wanted again; and load a map again to see
-that nothing is examined twice.
+that nothing is examined twice. They try the three settings that make more
+of such walls, each against a wall, a door and a box, at the ends of its
+range and just inside and outside the distances it sets, and with a faint
+texture whose cuts are not worth making from far off; the boxes' own
+allowances for building and for drawing, which must neither wait for the
+walls' nor take from them; and the run of color across a piece: one vertex
+by hand, then a wall whose panel climbs in tone drawn in flat pieces and
+again with runs, the same triangles, every corner within two levels of the
+texture in all four repeats, another frame of the texture with runs of its
+own, and a strip the width of the wall left in its one color.
 The screen tests cover when an unchanged status bar is left in place, and
 the UI tests that every picture name draws what it did before with
 `xgl_hudpieces` off, and that with it on a picture is drawn from its pixels:

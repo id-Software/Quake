@@ -166,6 +166,13 @@ typedef struct {
  * texels square has as much to show as one of 64, in a quarter of the
  * texels. This is the side of the square a small one is taken up to. */
 #define XGL_SHAPE_FULL 64
+/* How the color of a node's part runs across it: for each of red, green and
+ * blue, the levels it gains in a texel along s and in a texel along t. The
+ * part has its color at `center`, in texels from the tree's origin, and
+ * lies between `low` and `high` each way. */
+typedef struct {
+    float along[3], down[3], center[2], low[2], high[2];
+} xgl_shape_shade_t;
 typedef struct {
     int width, height;
     /* The texels a repeat counts as: its own, or those of a square of
@@ -180,18 +187,22 @@ typedef struct {
     /* What each node's part of the texture is drawn in when it is a piece:
      * three bytes for each node. */
     byte *colors;
+    /* And how that color runs across the part; NULL where there was no
+     * memory for it, and the pieces are each of one color. */
+    xgl_shape_shade_t *shades;
     /* How many of the cuts, first found first, a step of detail makes that
      * pays for a number of pieces: cuts[n] for n pieces. Not always n - 1.
-     * Like details, the bars of one light, are found one after another and
-     * are worth about the same, and a step that stopped among them would
-     * show some of them and not the rest; it stops before them all or
-     * after them all, whichever is nearer what it pays for. */
+     * Matched pieces, the bars of one light, are cut out one after another,
+     * and a step that stopped among them would show some of them and not
+     * the rest; it stops before them all or after them all, whichever is
+     * nearer what it pays for. */
     byte cuts[XGL_SHAPE_PIECES + 1];
     /* Not the division's own: what the code that cuts walls along it has
-     * worked out about its steps of detail, kept here to be found again.
-     * steps_key is zero when the division is made. */
-    int steps_key;
-    byte steps[XGL_SHAPE_STEPS];
+     * worked out about its steps of detail, kept here to be found again,
+     * for each of the two kinds of thing it cuts. steps_key is zero when
+     * the division is made. */
+    int steps_key[2];
+    byte steps[2][XGL_SHAPE_STEPS];
 } xgl_shape_tree_t;
 /* The division that walls of a texture are cut along, worked out the first
  * time it is asked for; NULL for a texture with no shapes worth following.
@@ -203,6 +214,9 @@ xgl_shape_tree_t *XGL_TextureShapes(texture_t *texture);
  * size laid over it, as the other frames of an animated texture are. NULL
  * when the texture does not fit the division or there is no memory. */
 const byte *XGL_ShapeColors(const xgl_shape_tree_t *tree, texture_t *texture);
+/* How each of those colors runs across its node's part, for the same
+ * texture; NULL when there are no colors or there was no memory. */
+const xgl_shape_shade_t *XGL_ShapeShades(const xgl_shape_tree_t *tree, texture_t *texture);
 /* Forget every division. */
 void XGL_ShapesClear(void);
 /* A new map's textures are loaded: forget the divisions of those that have
@@ -245,6 +259,13 @@ typedef struct {
     int count, center;
     /* The node of the division it is: its color is that node's. */
     int node;
+    /* Where the repeat of the texture that the piece lies in begins, in
+     * texture coordinates: a corner less this is where the corner is in the
+     * division. across: bit 0 set for a piece that runs across every
+     * repeat along s, bit 1 along t; its color cannot run along that way,
+     * and `begin` is then where any repeat begins. */
+    float begin[2];
+    int across;
 } xgl_shape_piece_t;
 /* Returns 0 when there is no such piece. */
 int XGL_ShapePiece(int index, xgl_shape_piece_t *piece);

@@ -501,6 +501,10 @@ static void setup_world(void)
     xgl_detaildensity.value = 0;
     /* Walls are cut along texture shapes only in the tests of that. */
     xgl_shapes.value = 0;
+    /* Walls cut along shapes as they were before these four settings,
+     * but in the tests of them. */
+    xgl_shapeworth.value = 1; xgl_shapedensity.value = 1; xgl_shapereach.value = 1;
+    xgl_shapeshade.value = 0;
     shape_texels[0] = shape_texels[1] = NULL; texel_calls = 0; printed[0] = 0;
     pattern_material = box_calls = 0;
     /* Most contracts exercise on-demand building without a per-frame limit;
@@ -2288,7 +2292,7 @@ static void test_shape_distance(void)
         assert(fabs(captured_area() - 128.0f * 128.0f) < 2);
         /* Finer is more cuts; not always more triangles, since a long piece
          * is halved for the light along it and its parts need not be. */
-        XGL_ShapeTerms(XGL_SurfaceShapes(&test_surface), steps[i], &terms);
+        XGL_ShapeTerms(XGL_SurfaceShapes(&test_surface), steps[i], XGL_SHAPED_WALLS, &terms);
         cuts[i] = XGL_ShapeCuts(XGL_SurfaceShapes(&test_surface), &terms);
         if (i) assert(steps[i] >= steps[i - 1] && cuts[i] >= cuts[i - 1]);
     }
@@ -2689,13 +2693,17 @@ static void test_shape_margin(void)
     assert(captured_count > 6);
     /* A box drawn as an entity is a wall to itself, with the same margin
      * between cut and plain; and once plain it is drawn plain at once, its
-     * cut mesh kept for when it is wanted again. */
+     * cut mesh kept for when it is wanted again. It is first cut from
+     * farther off than a wall of the same texture is: about twice as far. */
     xgl_detaildistance.value = 768;
     xgl_detailbuild.value = 128;
     external = test_model; external_surface = test_surface;
     external.surfaces = &external_surface;
     memset(&entity, 0, sizeof(entity));
     entity.model = &external;
+    for (z = 1500; z > 100 && XGL_ShapeStep(XGL_SurfaceShapes(&test_surface), z * z, XGL_SHAPED_BOXES) <= 0; z -= 1) {}
+    assert(z > 1.6f * first_cut && z < 2.4f * first_cut);
+    first_cut = z;
     for (i = 0; i < 6; ++i) {
         static const float back[6] = {40, -4, 40, 0, 40, -4};
         r_origin[2] = back[i] ? first_cut + back[i] : first_cut * 1.5f;
@@ -2713,6 +2721,364 @@ static void test_shape_margin(void)
     XGL_WorldShutdown();
 }
 
+/* How far off the test face is first cut along shapes, as one of a kind.
+ * The frame comes first: a changed setting is taken up when the world is
+ * next drawn, and the steps worked out for the old settings then no longer
+ * hold. */
+static float first_cut_distance(int kind)
+{
+    xgl_shape_tree_t *tree;
+    float z;
+    begin_frame();
+    tree = XGL_SurfaceShapes(&test_surface);
+    assert(tree);
+    for (z = 3000; z > 1 && XGL_ShapeStep(tree, z * z, kind) <= 0; z -= 1) {}
+    return z;
+}
+
+/* The three settings that make more of walls cut along shapes: what a cut
+ * must gain, how many pieces a wall is given for its distance, and how far
+ * off it is cut at all. Each at 1 is the wall as the detail settings alone
+ * would have it. */
+static byte faint_image[64 * 64];
+static void test_shape_settings(void)
+{
+    static model_t door, external;
+    static msurface_t external_surface;
+    xgl_shape_terms_t terms;
+    xgl_shape_tree_t *tree;
+    entity_t entity;
+    float plain, half, wall, twice, box, worth, z;
+    int x, y, finer;
+    /* A faint panel: seen from far off, cutting round it gains less than
+     * the detail settings ask of a split. */
+    setup_world();
+    for (y = 0; y < 64; ++y)
+        for (x = 0; x < 64; ++x)
+            faint_image[y * 64 + x] = (byte)(x >= 16 && x < 40 && y >= 12 && y < 44 ? 108 : 100);
+    shape_texels[0] = faint_image;
+    shape_width = shape_height = 64;
+    test_texture.width = test_texture.height = 64;
+    xgl_shapes.value = 1;
+    xgl_detaildensity.value = 160;
+    r_fullbright.value = 1;
+    XGL_WorldNewMap();
+    plain = first_cut_distance(XGL_SHAPED_WALLS);
+    tree = XGL_SurfaceShapes(&test_surface);
+    XGL_ShapeTerms(tree, 3, XGL_SHAPED_WALLS, &terms);
+    worth = terms.worth;
+    assert(worth > 0);
+    /* Asked for half as much, it is cut from more than twice as far. */
+    xgl_shapeworth.value = .5f;
+    half = first_cut_distance(XGL_SHAPED_WALLS);
+    XGL_ShapeTerms(tree, 3, XGL_SHAPED_WALLS, &terms);
+    assert(fabs(terms.worth - worth / 2) < worth * .001f);
+    assert(plain > 60 && plain < 160 && half > 2 * plain);
+    /* What a cut must gain is judged where the wall is, however many
+     * pieces it is given there: twice the pieces, or a box's four times,
+     * bring this wall no cut that was not worth making. And the steps of a
+     * wall and of a box are worked out apart: asking after the one leaves
+     * the other's as they were. */
+    xgl_shapeworth.value = 1;
+    assert(first_cut_distance(XGL_SHAPED_WALLS) == plain);
+    assert(first_cut_distance(XGL_SHAPED_BOXES) == plain);
+    assert(first_cut_distance(XGL_SHAPED_WALLS) == plain);
+    xgl_shapedensity.value = 2;
+    assert(first_cut_distance(XGL_SHAPED_WALLS) == plain);
+    xgl_shapedensity.value = 1;
+    xgl_shapeworth.value = .5f;
+    assert(first_cut_distance(XGL_SHAPED_WALLS) == half);
+    /* Between the two distances the wall is drawn plain at 1, cut at .5. */
+    r_origin[2] = (plain + half) / 2;
+    begin_frame();
+    assert(captured_count > 6 && XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    xgl_shapeworth.value = 1;
+    begin_frame();
+    assert(captured_count == 6 && !XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    /* The setting is kept between a sixteenth and four. */
+    xgl_shapeworth.value = 0;
+    begin_frame();
+    XGL_ShapeTerms(tree, 3, XGL_SHAPED_WALLS, &terms);
+    assert(fabs(terms.worth - worth / 16) < worth * .001f);
+    xgl_shapeworth.value = 100;
+    begin_frame();
+    XGL_ShapeTerms(tree, 3, XGL_SHAPED_WALLS, &terms);
+    assert(fabs(terms.worth - worth * 4) < worth * .004f);
+    XGL_WorldShutdown();
+
+    /* The pieces a wall is given. The panel in strong tones: every cut is
+     * worth making, and only the count of pieces holds them back. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    wall = first_cut_distance(XGL_SHAPED_WALLS);
+    box = first_cut_distance(XGL_SHAPED_BOXES);
+    tree = XGL_SurfaceShapes(&test_surface);
+    xgl_shapedensity.value = 2;
+    twice = first_cut_distance(XGL_SHAPED_WALLS);
+    /* Twice the pieces is the same pieces from the square root of two times
+     * as far. */
+    assert(twice > 1.38f * wall && twice < 1.45f * wall);
+    /* A box has four times the pieces whatever the walls have: it is first
+     * cut from twice as far as a wall at 1, and as before with walls at 2. */
+    assert(box > 1.95f * wall && box < 2.05f * wall);
+    assert(first_cut_distance(XGL_SHAPED_BOXES) == box);
+    /* With the walls at more than four, it has what they have. */
+    xgl_shapedensity.value = 8;
+    z = first_cut_distance(XGL_SHAPED_WALLS);
+    assert(z > 2.7f * wall && first_cut_distance(XGL_SHAPED_BOXES) == z);
+    /* The setting is kept between one and sixteen. */
+    xgl_shapedensity.value = 0;
+    assert(first_cut_distance(XGL_SHAPED_WALLS) == wall);
+    xgl_shapedensity.value = 100;
+    z = first_cut_distance(XGL_SHAPED_WALLS);
+    assert(z > 3.9f * wall && z < 4.1f * wall);
+    /* At every distance a wall at 2 is cut at least as finely as at 1. */
+    finer = 0;
+    for (z = 40; z < 600; z += 7) {
+        xgl_shapedensity.value = 1;
+        begin_frame();
+        x = XGL_ShapeStep(tree, z * z, XGL_SHAPED_WALLS);
+        xgl_shapedensity.value = 2;
+        begin_frame();
+        y = XGL_ShapeStep(tree, z * z, XGL_SHAPED_WALLS);
+        assert(y >= x);
+        finer += y > x;
+    }
+    assert(finer > 10);
+
+    /* How far off. The detail range is 250 units and the face reaches about
+     * 90 from its middle, so it is in range to 340; with twice the pieces
+     * it would be cut to well beyond that, and the range is what stops it. */
+    xgl_detaildistance.value = 250;
+    assert(twice > 500);
+    r_origin[2] = 360;
+    XGL_WorldNewMap(); /* A wall that was cut is kept cut from farther off. */
+    begin_frame();
+    assert(captured_count == 6 && !xgl_surfaces[0].detail.vertices);
+    /* At 1.25 it is in range to 250 * 1.25 + 90: about 403. */
+    xgl_shapereach.value = 1.25f;
+    begin_frame();
+    assert(captured_count > 6 && XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    r_origin[2] = 395;
+    XGL_WorldNewMap();
+    begin_frame();
+    assert(captured_count > 6 && XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    r_origin[2] = 412;
+    XGL_WorldNewMap();
+    begin_frame();
+    assert(captured_count == 6 && !xgl_surfaces[0].detail.vertices);
+    /* The setting is kept between one and four: at four, in range to 1090. */
+    xgl_shapereach.value = 0;
+    r_origin[2] = 360;
+    begin_frame();
+    assert(captured_count == 6 && !xgl_surfaces[0].detail.vertices);
+    xgl_shapereach.value = 100;
+    xgl_shapedensity.value = 16;
+    r_origin[2] = 1080;
+    begin_frame();
+    assert(captured_count > 6 && XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    r_origin[2] = 1100;
+    XGL_WorldNewMap();
+    begin_frame();
+    assert(captured_count == 6 && !xgl_surfaces[0].detail.vertices);
+    /* A wall with no shapes has the detail range as it is: in the ring
+     * beyond it no finer mesh is built for it, whatever it has to show. */
+    xgl_shapereach.value = 1.25f;
+    xgl_shapedensity.value = 2;
+    xgl_shapes.value = 0;
+    pattern_material = 1;
+    r_origin[2] = 360;
+    begin_frame();
+    assert(captured_count == 6 && !xgl_surfaces[0].detail.vertices);
+    r_origin[2] = 330;
+    begin_frame();
+    assert(captured_count > 6 && xgl_surfaces[0].detail.vertices);
+    pattern_material = 0;
+    xgl_shapes.value = 1;
+    XGL_WorldShutdown();
+
+    /* A door is a wall: its faces are drawn apart from the world's, by
+     * their own distance, and have the walls' reach. The door here is a
+     * second face of the map that no leaf shows. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    xgl_shapedensity.value = 2;
+    xgl_detaildistance.value = 250;
+    memset(wall_edges, 0, sizeof(wall_edges));
+    wall_edge_count = 1;
+    wall_face(0, 0, 0, 128, 128, NULL);
+    wall_face(1, 0, 0, 128, 128, NULL);
+    wall_world(2);
+    test_leaves[1].nummarksurfaces = 1;
+    door = test_model;
+    door.firstmodelsurface = 1; door.nummodelsurfaces = 1;
+    memset(&entity, 0, sizeof(entity));
+    entity.model = &door;
+    entity.origin[0] = 400; /* Well away from the world's own face. */
+    r_origin[0] = 464; r_origin[2] = 300;
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count == 6 && !XGL_SurfaceIsCut(&xgl_surfaces[1]));
+    xgl_shapereach.value = 1.25f; /* In range to 312. */
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count > 6 && XGL_SurfaceIsCut(&xgl_surfaces[1]));
+    r_origin[2] = 320;
+    XGL_WorldNewMap();
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count == 6 && !XGL_SurfaceIsCut(&xgl_surfaces[1]));
+    /* A door with no shapes has the detail range as it is, whatever it has
+     * to show: plain at 300, the finer mesh at 240. */
+    xgl_shapes.value = 0;
+    pattern_material = 1;
+    r_origin[2] = 300;
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count == 6 && !xgl_surfaces[1].detail.vertices);
+    r_origin[2] = 240;
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count > 6 && xgl_surfaces[1].detail.vertices);
+    pattern_material = 0;
+    xgl_shapes.value = 1;
+    /* A box has twice the detail range whatever the walls have, and never
+     * less than they have. */
+    external = test_model; external_surface = test_surface;
+    external.surfaces = &external_surface;
+    external.numsurfaces = external.nummodelsurfaces = 1;
+    entity.model = &external;
+    xgl_shapereach.value = 1;
+    r_origin[2] = 480;
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count > 6 && XGL_SurfaceIsCut(XGL_BrushModelFace(&external, &external_surface)));
+    r_origin[2] = 520;
+    XGL_WorldNewMap();
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count == 6);
+    xgl_shapereach.value = 3; /* In range to 750. */
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(captured_count > 6 && XGL_SurfaceIsCut(XGL_BrushModelFace(&external, &external_surface)));
+    XGL_WorldShutdown();
+}
+
+/* The boxes of health and ammunition are built and drawn from allowances
+ * of their own: they neither wait behind the walls of the room nor are left
+ * plain when the walls have spent theirs, and they take nothing from the
+ * walls. A door is a wall, and has the walls' allowances. */
+static int draw_brush(entity_t *entity)
+{
+    captured_count = 0;
+    XGL_DrawBrushModel(entity);
+    return captured_count / 3;
+}
+
+static void test_box_allowances(void)
+{
+    static model_t boxes[2], door;
+    static msurface_t box_surfaces[2];
+    entity_t box_entity[2], door_entity;
+    xgl_surface_cache_t *face[2];
+    int i, triangles, used, built;
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    memset(wall_edges, 0, sizeof(wall_edges));
+    wall_edge_count = 1;
+    wall_face(0, 0, 0, 128, 128, NULL);
+    wall_face(1, 0, 0, 128, 128, NULL); /* The door's: no leaf shows it. */
+    wall_world(2);
+    test_leaves[1].nummarksurfaces = 1;
+    door = test_model;
+    door.firstmodelsurface = 1; door.nummodelsurfaces = 1;
+    memset(&door_entity, 0, sizeof(door_entity));
+    door_entity.model = &door;
+    for (i = 0; i < 2; ++i) {
+        boxes[i] = test_model; box_surfaces[i] = wall_surfaces[0];
+        boxes[i].surfaces = &box_surfaces[i];
+        boxes[i].numsurfaces = boxes[i].nummodelsurfaces = 1;
+        memset(&box_entity[i], 0, sizeof(box_entity[i]));
+        box_entity[i].model = &boxes[i];
+    }
+    r_origin[2] = 60;
+    /* Building: one mesh a frame for the walls, and one for the boxes. The
+     * wall takes the walls'; the first box is built all the same, the
+     * second waits for the next frame, and so does the door. */
+    xgl_detailbuild.value = 16;
+    begin_frame();
+    assert(XGL_SurfaceIsCut(&xgl_surfaces[0]) && xgl_detail_built >= 16 && !xgl_box_built);
+    built = xgl_detail_built;
+    triangles = draw_brush(&box_entity[0]);
+    face[0] = XGL_BrushModelFace(&boxes[0], &box_surfaces[0]);
+    assert(triangles > 2 && XGL_SurfaceIsCut(face[0]));
+    assert(xgl_detail_built == built && xgl_box_built >= 8);
+    assert(draw_brush(&box_entity[1]) == 2);
+    face[1] = XGL_BrushModelFace(&boxes[1], &box_surfaces[1]);
+    assert(!XGL_SurfaceIsCut(face[1]));
+    assert(draw_brush(&door_entity) == 2 && !XGL_SurfaceIsCut(&xgl_surfaces[1]));
+    begin_frame();
+    assert(!xgl_detail_built && !xgl_box_built);
+    assert(draw_brush(&box_entity[0]) == triangles && !xgl_box_built);
+    assert(draw_brush(&box_entity[1]) == triangles && XGL_SurfaceIsCut(face[1]));
+    built = xgl_box_built;
+    assert(built >= 8 && !xgl_detail_built);
+    assert(draw_brush(&door_entity) == triangles && XGL_SurfaceIsCut(&xgl_surfaces[1]));
+    assert(xgl_detail_built >= 16 && xgl_box_built == built);
+    /* The boxes' is half the walls': with the walls allowed one and a half
+     * times what a box's face comes to, the second box still waits. */
+    xgl_detailbuild.value = built * 1.5f;
+    XGL_WorldNewMap();
+    begin_frame();
+    assert(draw_brush(&box_entity[0]) == triangles && xgl_box_built == built);
+    assert(draw_brush(&box_entity[1]) == 2 && xgl_box_built == built);
+    assert(draw_brush(&door_entity) == triangles);
+    /* And with the walls allowed three times that, both are built. */
+    xgl_detailbuild.value = built * 3.0f;
+    XGL_WorldNewMap();
+    begin_frame();
+    assert(draw_brush(&box_entity[0]) == triangles && xgl_box_built == built);
+    assert(draw_brush(&box_entity[1]) == triangles && xgl_box_built == 2 * built);
+    /* Drawing: the boxes have a quarter of the walls' triangles to
+     * themselves. Here that is just one box's worth: the first is drawn
+     * cut though the walls have spent all of theirs, the second plain, and
+     * the door plain. Nothing is taken from the walls'. */
+    xgl_detailbuild.value = 0;
+    xgl_detailtris.value = (float)(4 * triangles);
+    begin_frame();
+    assert(!xgl_box_used);
+    xgl_detail_used = used = 8 * triangles;
+    assert(draw_brush(&box_entity[0]) == triangles && xgl_box_used == triangles);
+    assert(draw_brush(&box_entity[1]) == 2 && xgl_box_used == triangles);
+    assert(draw_brush(&door_entity) == 2);
+    assert(xgl_detail_used == used);
+    /* Each frame has the allowance afresh, and what the door takes is the
+     * walls'. */
+    begin_frame();
+    used = xgl_detail_used;
+    assert(used == triangles && !xgl_box_used);
+    assert(draw_brush(&box_entity[1]) == triangles && xgl_detail_used == used);
+    assert(draw_brush(&door_entity) == triangles && xgl_detail_used == used + triangles);
+    assert(xgl_box_used == triangles);
+    /* With less than one box's worth a box is drawn plain. */
+    xgl_detailtris.value = (float)(4 * triangles - 4);
+    begin_frame();
+    assert(draw_brush(&box_entity[0]) == 2 && !xgl_box_used);
+    XGL_WorldShutdown();
+}
+
 /* A wall of a small texture is given pieces, and weighs a cut, as a wall of
  * the same picture at full size would be: a sign 32 texels square has as
  * much to show as a panel of 64. */
@@ -2727,9 +3093,9 @@ static void test_small_shape_distance(void)
     tree = XGL_SurfaceShapes(&test_surface);
     assert(tree && tree->width == 64 && tree->area == 64 * 64);
     full_area = tree->area;
-    step = XGL_ShapeStep(tree, 250.0f * 250.0f);
+    step = XGL_ShapeStep(tree, 250.0f * 250.0f, XGL_SHAPED_WALLS);
     assert(step > 0);
-    XGL_ShapeTerms(tree, step, &full);
+    XGL_ShapeTerms(tree, step, XGL_SHAPED_WALLS, &full);
     XGL_WorldShutdown();
     /* The same picture, half the size. */
     setup_world();
@@ -2747,11 +3113,11 @@ static void test_small_shape_distance(void)
     /* By its own texels a repeat would have less than two pieces from 250
      * units and the wall would be plain. It is cut. */
     assert(32 * 32 * xgl_detaildensity.value / ((250.0f * 250.0f + 64) * XGL_SHAPE_PER_PIECE) < 2);
-    assert(XGL_ShapeStep(tree, 250.0f * 250.0f) > 0);
+    assert(XGL_ShapeStep(tree, 250.0f * 250.0f, XGL_SHAPED_WALLS) > 0);
     /* The same step asks as much of where a cut comes in the order and of
      * how wide a part must be, which is a matter of pixels; and a quarter
      * of the gain, there being a quarter of the texels to gain it among. */
-    XGL_ShapeTerms(tree, step, &small);
+    XGL_ShapeTerms(tree, step, XGL_SHAPED_WALLS, &small);
     assert(small.most == full.most && small.thin == full.thin);
     assert(fabs(small.worth * 4 - full.worth) <= 1e-4f * full.worth);
     r_origin[2] = 700;
@@ -2925,6 +3291,192 @@ static void test_shape_animation(void)
     XGL_WorldShutdown();
 }
 
+/* A piece's color runs across it as its part of the texture does. Three
+ * pictures, 64 texels square: the panel with its tone climbing two levels a
+ * texel from left to right, and the strip's climbing faintly along its
+ * length; the same with the tone falling down the panel instead, another
+ * frame of it; and the strip alone. */
+static byte run_images[3][64 * 64];
+static int run_picture(int image, int x, int y)
+{
+    x &= 63; y &= 63;
+    if (y >= 52 && y < 56) return 150 + x * 12 / 64;
+    if (image < 2 && x >= 16 && x < 40 && y >= 12 && y < 44)
+        return image ? 104 - 2 * (y - 12) : 40 + 2 * (x - 16);
+    return 200;
+}
+
+static void setup_runs(int image)
+{
+    int i, x, y;
+    setup_world();
+    for (i = 0; i < 3; ++i)
+        for (y = 0; y < 64; ++y)
+            for (x = 0; x < 64; ++x) run_images[i][y * 64 + x] = (byte)run_picture(i, x, y);
+    shape_texels[0] = run_images[image]; shape_texels[1] = run_images[1];
+    shape_width = shape_height = 64;
+    test_texture.width = test_texture.height = 64;
+    xgl_shapes.value = 1;
+    r_fullbright.value = 1;
+    XGL_WorldNewMap();
+}
+
+/* How far what was drawn is from a picture, in levels of 255: at every
+ * corner of every triangle, against the texel just inside the triangle
+ * from that corner. The worst in the panel, the worst anywhere, and the
+ * mean; and how many triangles are not of one color. */
+static void run_errors(int image, float *panel, float *worst, float *mean, int *shaded)
+{
+    const xgl_native_vertex_t *vertex;
+    float x, y, cx, cy, error, sum;
+    int i, j, k, tx, ty;
+    *panel = *worst = 0; *shaded = 0;
+    sum = 0;
+    assert(captured_count >= 9 && captured_count % 3 == 0);
+    assert(fabs(captured_area() - 128.0f * 128.0f) < 2);
+    for (i = 0; i < captured_count; i += 3) {
+        vertex = &captured[i];
+        cx = (vertex[0].position[0] + vertex[1].position[0] + vertex[2].position[0]) / 3;
+        cy = (vertex[0].position[1] + vertex[1].position[1] + vertex[2].position[1]) / 3;
+        k = 0;
+        for (j = 0; j < 3; ++j) {
+            assert(vertex[j].color.rgb[1] == vertex[j].color.rgb[0] && vertex[j].color.rgb[2] == vertex[j].color.rgb[0]);
+            k += vertex[j].color.rgb[0] != vertex[0].color.rgb[0];
+            x = vertex[j].position[0] + (cx - vertex[j].position[0]) * .02f;
+            y = vertex[j].position[1] + (cy - vertex[j].position[1]) * .02f;
+            tx = (int)floor(x); ty = (int)floor(y);
+            error = (float)fabs(vertex[j].color.rgb[0] * 255 - run_picture(image, tx, ty));
+            sum += error;
+            if (error > *worst) *worst = error;
+            if ((tx & 63) >= 16 && (tx & 63) < 40 && (ty & 63) >= 12 && (ty & 63) < 44 && error > *panel)
+                *panel = error;
+        }
+        *shaded += k != 0;
+    }
+    *mean = sum / captured_count;
+}
+
+static void test_shape_shading(void)
+{
+    static const byte color[3] = {100, 250, 4};
+    static xgl_native_vertex_t flat[XGL_SHAPE_TRIANGLES * 3];
+    xgl_shape_shade_t shade;
+    const xgl_shape_shade_t *shades;
+    xgl_shape_tree_t *tree;
+    float where[2], panel, worst, mean, flat_panel, flat_mean;
+    byte material[3];
+    int i, k, count, shaded, runs;
+    /* One vertex. The color runs from the part's middle to where the vertex
+     * is, each of red, green and blue by its own slopes, to the nearest
+     * level and no farther than black or white. */
+    memset(&shade, 0, sizeof(shade));
+    shade.along[0] = 2; shade.along[1] = 3; shade.along[2] = -2;
+    shade.down[0] = 1; shade.down[1] = 0; shade.down[2] = -1;
+    shade.center[0] = 10; shade.center[1] = 20;
+    shade.low[0] = 4; shade.high[0] = 16; shade.low[1] = 12; shade.high[1] = 28;
+    where[0] = 12; where[1] = 23;
+    XGL_ShapeMaterial(color, NULL, where, 0, material);
+    assert(material[0] == 100 && material[1] == 250 && material[2] == 4);
+    XGL_ShapeMaterial(color, &shade, where, 0, material);
+    assert(material[0] == 107 && material[1] == 255 && material[2] == 0);
+    /* Along a way the piece runs across every repeat, there is no run. */
+    XGL_ShapeMaterial(color, &shade, where, 1, material);
+    assert(material[0] == 103 && material[1] == 250 && material[2] == 1);
+    XGL_ShapeMaterial(color, &shade, where, 2, material);
+    assert(material[0] == 104 && material[1] == 255 && material[2] == 0);
+    XGL_ShapeMaterial(color, &shade, where, 3, material);
+    assert(material[0] == 100 && material[1] == 250 && material[2] == 4);
+    /* The run goes on two texels past the part and no farther. */
+    where[0] = 17.5f;
+    XGL_ShapeMaterial(color, &shade, where, 2, material);
+    assert(material[0] == 115);
+    where[0] = 40;
+    XGL_ShapeMaterial(color, &shade, where, 2, material);
+    assert(material[0] == 116);
+    where[0] = 2.5f;
+    XGL_ShapeMaterial(color, &shade, where, 2, material);
+    assert(material[0] == 85);
+    where[0] = -50; where[1] = 100;
+    XGL_ShapeMaterial(color, &shade, where, 0, material);
+    assert(material[0] == 94 && material[1] == 226 && material[2] == 10);
+    shade.along[0] = .3f; shade.down[0] = 0;
+    where[0] = 11; where[1] = 20;
+    XGL_ShapeMaterial(color, &shade, where, 0, material);
+    assert(material[0] == 100);
+    shade.along[0] = .6f;
+    XGL_ShapeMaterial(color, &shade, where, 0, material);
+    assert(material[0] == 101);
+
+    /* The wall drawn with each piece in one color: no triangle has two,
+     * and in the panel the color is five or six levels out at the sides of
+     * each of the bands it is cut into. */
+    setup_runs(0);
+    xgl_shapeshade.value = 0;
+    begin_frame();
+    run_errors(0, &flat_panel, &worst, &flat_mean, &shaded);
+    assert(!shaded && flat_panel >= 5 && flat_panel <= 7 && worst <= 7);
+    count = captured_count;
+    assert(count <= XGL_SHAPE_TRIANGLES * 3);
+    memcpy(flat, captured, (size_t)count * sizeof(flat[0]));
+    assert(!box_calls && !sample_calls);
+    /* With the runs it is the same triangles, and in the panel every corner
+     * of every one of them, in all four repeats the face shows, is within
+     * two levels of the picture there. Nothing was sampled for it. */
+    xgl_shapeshade.value = 1;
+    begin_frame();
+    assert(captured_count == count && !box_calls && !sample_calls);
+    for (i = 0; i < count; ++i)
+        for (k = 0; k < 3; ++k) assert(captured[i].position[k] == flat[i].position[k]);
+    run_errors(0, &panel, &worst, &mean, &shaded);
+    assert(panel <= 2 && worst <= 7 && shaded >= 32 && mean < flat_mean / 2);
+    /* The other frame of the texture, laid over the same division, has its
+     * own runs: down the panel. */
+    shape_frame = test_texture;
+    shape_frame.gl_texturenum = 2;
+    test_texture.anim_total = shape_frame.anim_total = 2;
+    test_texture.anim_min = 0; test_texture.anim_max = 1; test_texture.anim_next = &shape_frame;
+    shape_frame.anim_min = 1; shape_frame.anim_max = 2; shape_frame.anim_next = &test_texture;
+    XGL_WorldNewMap();
+    cl.time = 0;
+    begin_frame();
+    run_errors(0, &panel, &worst, &mean, &shaded);
+    assert(panel <= 2 && captured_count == count);
+    cl.time = .1;
+    begin_frame();
+    assert(!profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] && captured_count == count);
+    run_errors(1, &panel, &worst, &mean, &shaded);
+    assert(panel <= 2 && shaded >= 32);
+    /* The bands lie across the fall, each the height of the panel: the
+     * fall shows in every one of them from top to bottom, where in one
+     * color each they would be thirty levels out at top and bottom. */
+    for (i = 0; i < count; i += 3)
+        for (k = 1; k < 3; ++k) {
+            const xgl_native_vertex_t *a = &captured[i], *b = &captured[i + k];
+            int ax = (int)floor(a->position[0] * .98f + b->position[0] * .02f) & 63;
+            int ay = (int)floor(a->position[1]) & 63, by = (int)floor(b->position[1]) & 63;
+            if (ax < 17 || ax >= 39 || ay < 12 || ay > 44 || by < 12 || by > 44) continue;
+            if (b->position[1] > a->position[1] + 8) assert(b->color.rgb[0] < a->color.rgb[0]);
+        }
+    XGL_WorldShutdown();
+
+    /* The strip alone. Its tone climbs along its length, and its part of
+     * the division has that run; but the strip is one piece the width of
+     * the face, across every repeat, where the tone climbs and falls back
+     * twice over. It is drawn in its one color. */
+    setup_runs(2);
+    xgl_shapeshade.value = 1;
+    begin_frame();
+    tree = XGL_SurfaceShapes(&test_surface);
+    shades = XGL_ShapeShades(tree, &test_texture);
+    assert(tree && shades);
+    runs = 0;
+    for (i = 0; i < tree->count; ++i) runs += shades[i].along[0] > .1f;
+    assert(runs > 0);
+    run_errors(2, &panel, &worst, &mean, &shaded);
+    assert(!shaded && worst <= 7);
+    XGL_WorldShutdown();
+}
+
 static void test_shape_limits(void)
 {
     int i, triangles;
@@ -2996,10 +3548,13 @@ int main(void)
     test_wall_by_position();
     test_unbuilt_shaped_first();
     test_shape_margin();
+    test_shape_settings();
+    test_box_allowances();
     test_small_face_of_shaped_wall();
     test_shape_map_change();
     test_faces_outside_view();
     test_shape_animation();
+    test_shape_shading();
     test_shape_limits();
     XGL_WorldShutdown();
     assert(xgl_cache_bytes == 0 && xgl_surfaces == NULL);
