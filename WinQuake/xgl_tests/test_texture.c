@@ -5,6 +5,11 @@
 #include <setjmp.h>
 #include <stdarg.h>
 
+/* The worker builds meshes from textures: it is stopped before anything of
+ * a texture is changed or released. How often that was asked. */
+static int builds_stopped;
+void XGL_WorldBuildsStop(void) { ++builds_stopped; }
+
 byte xgl_palette[768];
 static jmp_buf error_jump;
 static int expect_error;
@@ -313,11 +318,12 @@ static void test_map_change(void)
     static byte wall[16 * 16], floor_a[16 * 16], floor_b[16 * 16], megabyte[1024 * 1024];
     byte before[3], after[3], tiny;
     unsigned int wall_revision, floor_revision, skin_revision;
-    int wall_id, floor_id, gone_id, skin_id, borrowed_id, id, i, first;
+    int wall_id, floor_id, gone_id, skin_id, borrowed_id, id, i, first, stops;
     char name[32];
     for (i = 0; i < 16 * 16; ++i) {
         wall[i] = (byte)(i * 7); floor_a[i] = (byte)(i * 3); floor_b[i] = (byte)(i * 5 + 1);
     }
+    stops = builds_stopped;
     wall_id = XGL_LoadTexture("wall", 16, 16, wall, true, false);
     floor_id = XGL_LoadTexture("floor", 16, 16, floor_a, true, false);
     gone_id = XGL_LoadTexture("gone", 16, 16, floor_b, true, false);
@@ -331,22 +337,32 @@ static void test_map_change(void)
     floor_revision = XGL_TextureRevision(floor_id);
     skin_revision = XGL_TextureRevision(skin_id);
     assert(wall_revision && floor_revision && skin_revision);
+    /* Nothing so far has changed or released anything a mesh could be
+     * building from: new textures in free places, and one's reduced images
+     * made for the main thread's own sampling. */
+    assert(builds_stopped == stops);
 
     XGL_TextureClearMap();
     /* The same texture again: nothing changes. */
     assert(XGL_LoadTexture("wall", 16, 16, wall, true, false) == wall_id);
     XGL_TextureMarkMap(wall_id);
     assert(XGL_TextureRevision(wall_id) == wall_revision);
-    /* The same name with other texels: the same number, a new revision. */
+    assert(builds_stopped == stops);
+    /* The same name with other texels: the same number, a new revision.
+     * The old texels go, and the worker is stopped first. */
     assert(XGL_LoadTexture("floor", 16, 16, floor_b, true, false) == floor_id);
     XGL_TextureMarkMap(floor_id);
     assert(XGL_TextureRevision(floor_id) != floor_revision);
+    assert(builds_stopped == stops + 1);
     /* Asked for by someone who is not the map: it is theirs now. */
     assert(XGL_LoadTexture("borrowed", 16, 16, floor_a, true, false) == borrowed_id);
     /* Until the map has loaded, the one nobody asked for is still there. */
-    assert(XGL_TextureRevision(gone_id));
+    assert(XGL_TextureRevision(gone_id) && builds_stopped == stops + 1);
     XGL_TextureSweepMap();
-    assert(!XGL_TextureRevision(gone_id));
+    assert(!XGL_TextureRevision(gone_id) && builds_stopped == stops + 2);
+    /* With nothing to release the worker is left alone. */
+    XGL_TextureSweepMap();
+    assert(builds_stopped == stops + 2);
     assert(XGL_TextureRevision(wall_id) == wall_revision);
     assert(XGL_TextureRevision(borrowed_id) && XGL_TextureRevision(skin_id) == skin_revision);
     assert(XGL_SampleTextureBox(wall_id, 5, 9, 8, after) && !memcmp(before, after, 3));
@@ -354,10 +370,13 @@ static void test_map_change(void)
     /* Another map change with nothing asked for again takes the map's and
      * leaves the others'. */
     XGL_TextureClearMap();
+    assert(builds_stopped == stops + 2);
     XGL_TextureSweepMap();
     assert(!XGL_TextureRevision(wall_id) && !XGL_TextureRevision(floor_id));
     assert(XGL_TextureRevision(borrowed_id) && XGL_TextureRevision(skin_id) == skin_revision);
+    assert(builds_stopped == stops + 3);
     XGL_TextureShutdown();
+    assert(builds_stopped == stops + 4);
 
     /* Seven megabytes of one map and seven of the next do not fit together
      * in eight: the going map's are released as their room is wanted. */
@@ -405,6 +424,57 @@ static void test_map_change(void)
     sample_is(id, 0, 0, 77, NULL);
     assert(!XGL_TextureRevision(id == first ? first + 1 : first));
     XGL_TextureShutdown();
+}
+
+/* A texture the worker is to build a mesh from has its reduced images made
+ * first, by the main thread, so that sampling it changes nothing of it: the
+ * worker only reads. They last until the room is wanted, and the worker is
+ * stopped before they go. */
+static void test_ready_for_the_worker(void)
+{
+    static byte checks[64 * 64], megabyte[1024 * 1024];
+    byte ready[3], unready[3];
+    char name[32];
+    int a, b, i, c, stops, mean;
+    for (i = 0; i < 64 * 64; ++i) checks[i] = (byte)(((i % 64) + (i / 64)) & 1 ? 40 : 200);
+    a = XGL_LoadTexture("ready", 64, 64, checks, true, false);
+    b = XGL_LoadTexture("unready", 64, 64, checks, true, false);
+    assert(a > 0 && b > 0 && a != b);
+    stops = builds_stopped;
+    XGL_TexturePrepare(a);
+    XGL_TexturePrepare(a);
+    /* No such material: nothing. */
+    XGL_TexturePrepare(0); XGL_TexturePrepare(-3); XGL_TexturePrepare(1000000); XGL_TexturePrepare(b + 1);
+    /* Fill the 8 MiB the materials may have to within one byte: the two
+     * textures, the reduced images of the first, 4095 bytes, seven
+     * megabytes and the rest. */
+    memset(megabyte, 9, sizeof(megabyte));
+    for (i = 0; i < 7; ++i) {
+        sprintf(name, "fill%d", i);
+        megabyte[0] = (byte)i;
+        assert(XGL_LoadTexture(name, 1024, 1024, megabyte, true, false) > 0);
+    }
+    assert(XGL_LoadTexture("rest", 1012, 1024, megabyte, true, false) > 0);
+    assert(builds_stopped == stops);
+    /* A wide box over the one made ready is the mean of its two tones.
+     * The other finds no room left for reduced images and has the texel. */
+    assert(XGL_SampleTextureBox(a, 31.5f, 31.5f, 16, ready));
+    assert(XGL_SampleTextureBox(b, 31.5f, 31.5f, 16, unready));
+    for (c = 0; c < 3; ++c) {
+        mean = (xgl_palette[40 * 3 + c] + xgl_palette[200 * 3 + c]) / 2;
+        assert(abs(ready[c] - mean) <= 1);
+        assert(unready[c] == xgl_palette[40 * 3 + c] || unready[c] == xgl_palette[200 * 3 + c]);
+    }
+    assert(abs(xgl_palette[40 * 3] - xgl_palette[200 * 3]) > 100);
+    assert(builds_stopped == stops);
+    /* One texture more: the reduced images give up their room for it, and
+     * the worker is stopped before they do. */
+    assert(XGL_LoadTexture("more", 64, 64, checks, true, false) > 0);
+    assert(builds_stopped == stops + 1);
+    assert(XGL_SampleTextureBox(a, 31.5f, 31.5f, 16, ready));
+    assert(!memcmp(ready, unready, 3));
+    XGL_TextureShutdown();
+    assert(builds_stopped == stops + 2);
 }
 
 int main (void)
@@ -470,6 +540,7 @@ int main (void)
     assert (!XGL_SampleTexture (alias, 0, 0, rgb, NULL));
 
     test_map_change();
+    test_ready_for_the_worker();
 
     test_index_samples();
     test_filtered_materials();

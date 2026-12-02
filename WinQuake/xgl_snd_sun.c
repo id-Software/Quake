@@ -31,6 +31,7 @@ slow graphics frames do not impose the original 1024-byte write limit.
 #include "quakedef.h"
 #include "xgl_render.h"
 #include "xgl_audio.h"
+#include "xgl_smp.h"
 #include "xgl_profile.h"
 
 #define XGL_AUDIO_BUFFER_BYTES 32768
@@ -64,6 +65,10 @@ void XGL_AudioInit(void)
 void XGL_AudioUpdate(void)
 {
     double now, start;
+    /* Sound is the main thread's. Work that the worker shares with it, a
+     * texture examined or a model's colors fitted as a map loads, comes
+     * through here from both. */
+    if (XGL_SMPOnWorker()) return;
     if (!sound_started || snd_blocked > 0 || !xgl_audio_inited ||
         snd_noextraupdate.value || xgl_audio_busy || xgl_audio_locks) return;
     now = Sys_FloatTime();

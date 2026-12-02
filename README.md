@@ -107,7 +107,7 @@ than leaving it out.
 | `+xgl_flame_subdivide 1` | Let the flames of torches be divided as other models are, once every other model in view has had its share of the allowance; 2 lets them be divided twice. By default, and below `high`, flames keep their original triangles. |
 | `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
 | `+xgl_alias_fit 0` | Color each corner of a model's triangles from the one skin texel it lands on. By default the corners have the colors that fit the skin best, worked out as a map loads; see [model colors](docs/render.md#model-colors). |
-| `+xgl_smp off` | Select serial vertex preparation. The default, `auto`, detects multiple CPUs; `on` requests a helper. 0, 1 and -1 mean off, on and auto, but a command line cannot carry -1: an option ends at a minus sign. |
+| `+xgl_smp off` | Do everything on one thread. The default, `auto`, detects multiple CPUs and uses a helper thread to prepare models, share the loading of a map and build wall meshes; `on` requests the helper. 0, 1 and -1 mean off, on and auto, but a command line cannot carry -1: an option ends at a minus sign. |
 | `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
 | `+xgl_detailerror 16` | Set how much a texture or shadow must differ before it is given more triangles; larger is coarser. |
 | `+xgl_detaildensity 160` | Set how many triangles a face may have for its apparent size; 0 gives every face the same limit. |
@@ -176,11 +176,14 @@ filter levels at another 8 MiB, and alias color caches at 1 MiB. The alias
 mesh cache, its fixed entry table, the normal tables and the reusable work
 array together are capped at another 1 MiB. The XGL audio ring is 32 KiB,
 building world meshes uses about 0.35 MiB of fixed scratch space, and a
-multiprocessor worker adds about 0.75 MiB. Cutting walls along
+multiprocessor worker adds about 0.9 MiB, besides the meshes it has built
+and the main thread has not yet taken into the world cache, 32 at the most.
+Cutting walls along
 [texture shapes](docs/render.md#texture-shapes) uses another 0.25 MiB of
 fixed scratch space and keeps about 3 KiB for each texture that has shapes;
 examining a texture borrows memory while a map loads, 0.3 MiB for one of 64
-texels square and about 4 MiB for the largest examined, 256 square.
+texels square and about 4 MiB for the largest examined, 256 square; with a
+worker two are examined at a time.
 Native contexts, window buffers, program data and
 library allocations are additional. These limits are not a measurement of
 total process memory.

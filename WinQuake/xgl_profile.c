@@ -90,6 +90,13 @@ void XGL_ProfileSMPWork(unsigned long completed_jobs, double worker_seconds)
     if (worker_seconds > 0) frame_sections[XGL_PROFILE_SMP_WORKER] += worker_seconds;
 }
 
+void XGL_ProfileSMPBackground(unsigned long completed_jobs, double worker_seconds)
+{
+    if (profile_active != 2) return;
+    frame_counts[XGL_PROFILE_SMP_BACKGROUND_JOBS] += completed_jobs;
+    if (worker_seconds > 0) frame_sections[XGL_PROFILE_SMP_BACKGROUND] += worker_seconds;
+}
+
 void XGL_ProfileAdd(xgl_profile_section_t section, double start)
 {
     double elapsed;
@@ -221,7 +228,9 @@ void XGL_ProfileEndFrame(void)
             "fallback (transform/subdivide/sample/pack) %.2f/%.2f/%.2f ms wall/submit/sync\n"
             "  SMP alias preparation: %.1f jobs/frame; main prepass %.2f worker %.2f "
             "main wait %.2f ms/frame (overlapping wall times); "
-            "%.1f more jobs/frame run by main while joining\n",
+            "%.1f more jobs/frame run by main while joining\n"
+            "  SMP mesh building: %.2f meshes/frame built by the worker in %.2f ms/frame, "
+            "outside every frame's own time\n",
             total_sections[XGL_PROFILE_WORLD_VISIBILITY] * scale,
             total_sections[XGL_PROFILE_WORLD_DETAIL_SELECT] * scale,
             total_sections[XGL_PROFILE_WORLD_BUILD] * scale,
@@ -302,7 +311,9 @@ void XGL_ProfileEndFrame(void)
             total_sections[XGL_PROFILE_SMP_PREPASS] * scale,
             total_sections[XGL_PROFILE_SMP_WORKER] * scale,
             total_sections[XGL_PROFILE_SMP_WAIT] * scale,
-            (double)total_counts[XGL_PROFILE_SMP_HELPED] / total_frames);
+            (double)total_counts[XGL_PROFILE_SMP_HELPED] / total_frames,
+            (double)total_counts[XGL_PROFILE_SMP_BACKGROUND_JOBS] / total_frames,
+            total_sections[XGL_PROFILE_SMP_BACKGROUND] * scale);
     }
     XGL_ProfileReset();
     report_start = now;

@@ -223,6 +223,23 @@ int XGL_StartupDone(void);
 /* Say once, in one line, which saved settings are not at their defaults
  * and were not given on the command line. */
 void XGL_NoteSavedSettings(void);
+/* xgl_world.c: have the worker build no more meshes, and wait until it is
+ * building none. Whatever is about to change or free something a mesh is
+ * built from calls this first: the map, a texture's texels or its reduced
+ * images, the division of a texture. Main thread only; costs nothing when
+ * the worker has none to build. */
+void XGL_WorldBuildsStop(void);
+/* xgl_texture.c: make a material's reduced images now, if they are to be
+ * had and have not been made, so that sampling it afterward changes
+ * nothing of it. */
+void XGL_TexturePrepare(int id);
+/* Put a texture down to be examined, with the frames of its animation, and
+ * then examine all that were put down and are not known yet: on the main
+ * thread and the worker together where there is a worker. For a map as it
+ * loads; XGL_TextureShapes examines one that was not foreseen. Nothing else
+ * may be asked of the divisions between the two. */
+void XGL_ShapesSchedule(texture_t *texture);
+void XGL_ShapesExamineScheduled(void);
 /* Forget every division. */
 void XGL_ShapesClear(void);
 /* How textures with grain are judged from now on: `grain` above zero is the

@@ -64,7 +64,7 @@ what limits `ultra`.
 | `xgl_detaildensity` | 160 | Triangles a face may have for its apparent size: this times its area over its squared distance, up to `xgl_detailface`. Larger gives near faces their limit sooner; 0 gives every face `xgl_detailface`. |
 | `xgl_detailtris` | 3072 | Detailed wall and brush-entity triangles per frame; faces beyond the allowance draw their coarse mesh. |
 | `xgl_detaildistance` | 512 | Distance within which faces are considered for detail and water uses its finer grid. |
-| `xgl_detailbuild` | 192 | Detailed-mesh triangles built per frame; one mesh is always allowed, 0 removes the limit. |
+| `xgl_detailbuild` | 192 | Detailed-mesh triangles built per frame; one mesh is always allowed, 0 removes the limit. It does not apply while a worker on a second processor builds them: see [multiprocessor rendering](#multiprocessor-rendering). |
 | `xgl_shapes` | 1 | Cut walls along the shapes of their textures where a texture has them; 0 draws every wall as a smooth mesh. See [texture shapes](#texture-shapes). |
 | `xgl_shapeworth` | .5 | What a cut along a texture's shapes must gain, as a share of what `xgl_detailerror` and `xgl_detailedge` ask of a split in a smooth mesh, clamped to 1/16–4; smaller makes more cuts, and 1 asks the same of both. |
 | `xgl_shapedensity` | 2 | How many times the pieces that `xgl_detaildensity` pays for at its distance a wall cut along shapes is given, clamped to 1–16. Item boxes have at least 4. |
@@ -86,7 +86,7 @@ what limits `ultra`.
 | `xgl_alias_shade` | 1 | Shade models on the CPU and submit them unlit; 0 uses native illumination. |
 | `xgl_hudpieces` | 16 | Rectangles of color a status-bar picture is drawn in, besides those its outline takes; 0 draws labelled stand-ins instead. |
 | `xgl_keepbar` | -1 | Leave an unchanged status bar in place instead of clearing and redrawing it: -1 in small windows only, 0 never, 1 whenever possible. |
-| `xgl_smp` | -1 | Worker thread for model preparation: -1 or `auto` automatic, 0 or `off`, 1 or `on`. |
+| `xgl_smp` | -1 | Worker thread on a second processor, which prepares models, shares the work of loading a map and builds wall meshes: -1 or `auto` automatic, 0 or `off`, 1 or `on`. See [multiprocessor rendering](#multiprocessor-rendering). |
 | `xgl_profile` | 0 | 1 reports graphics timings and native call counts; 2 adds preparation and cache detail. Output goes to the terminal once per second. |
 | `_snd_mixahead` | 0.3 | Audio lookahead in seconds for XGL; an existing archived value overrides this default. |
 | `r_wateralpha` | 1 | Water opacity; values below 1 request native blending. |
@@ -210,7 +210,9 @@ with clear shapes are therefore drawn another way, described under
 - Detailed meshes are built on demand, at most `xgl_detailbuild` triangles
   per frame, so entering a new area fills in over a number of frames instead
   of stalling one. A face with nothing to show in more detail is examined
-  once and keeps only its coarse mesh.
+  once and keeps only its coarse mesh. On a machine with a second processor
+  they are built there instead, outside the frames and without that limit:
+  see [multiprocessor rendering](#multiprocessor-rendering).
 - Each frame, visible faces within `xgl_detaildistance` are ranked by
   projected size and the largest receive their detailed mesh until
   `xgl_detailtris` triangles are used. A face detailed in the previous frame
@@ -486,7 +488,9 @@ grain add to it once more in 0.1.18: 20%, 16% and 17% for the same three
 maps at the default settings, and 12% for `e1m6`. `high` and `ultra` pass
 more textures and so divide more of them to the end: there the three maps
 take 20 to 39% and 55 to 127% longer than in 0.1.17. None of that is timed
-on the machine either.
+on the machine either. With a second processor the textures are examined
+two at a time, which takes about four tenths off that work on a development
+host: see [multiprocessor rendering](#multiprocessor-rendering).
 
 A texture is examined once for as long as it stays loaded, not once a map.
 While a map loads, the textures of the one before are kept; one the new map
@@ -629,7 +633,8 @@ names, at each depth of subdivision the settings then allow the model: a
 weapon in hand (a model named `progs/v_...`) at `xgl_weapon_subdivide`, any
 other at depth 0 and at each depth up to `xgl_alias_subdivide` that the
 `xgl_entity_triangles` allowance could give it. The console says how many
-were made and how long they took. A fit lasts as long as its skin stays
+were made and how long they took; with a second processor they are made
+two at a time. A fit lasts as long as its skin stays
 loaded, so a later map makes only those of models not met before. One not
 foreseen when the map loaded, a player's colors or a depth allowed by a
 setting changed since, is made when the model is first drawn so. There is
@@ -751,15 +756,18 @@ far off, against 3 before.
 
 ### Multiprocessor rendering
 
-`xgl_smp` controls CPU preparation of vertices for animated models. The
-default (`-1`) uses a worker thread when more than one CPU is online, which
+`xgl_smp` controls a worker thread that takes work off the thread that
+draws: it prepares the vertices of animated models in every frame, shares
+the work of loading a map, and builds the detailed meshes of walls. The
+default (`-1`) uses the worker when more than one CPU is online, which
 means none on a single-processor machine. Use `0` to select the serial path
 or `1` to request the worker explicitly; `auto`, `off` and `on` mean -1, 0
 and 1, and `auto` is the one to use on a command line, where an option ends
-at a minus sign and `+xgl_smp -1` sets nothing. The mode is taken up, and
-reported in one `XGL SMP:` line, once the startup commands have all run: a
-value saved in `config.cfg` that the command line overrides is neither
-acted on nor reported.
+at a minus sign and `+xgl_smp -1` sets nothing. The mode is taken up once
+the startup commands have all run, when the first map loads or the screen
+is first drawn, and reported in one `XGL SMP:` line: a value saved in
+`config.cfg` that the command line overrides is neither acted on nor
+reported.
 
 Quake saves eight of the renderer's settings in `config.cfg`: `xgl_smp`,
 `xgl_alias_subdivide`, `xgl_entity_triangles`, `xgl_sprite_cells`,
@@ -769,6 +777,8 @@ command line is applied after that file and overrides it, as does
 at its default and was not given on the command line is named once at
 startup, in a line beginning `XGL: saved settings in use, not the
 defaults:`.
+
+#### Models, in every frame
 
 While the main thread draws the world, the worker places each model's points
 from its pose, works out their light and prepares gamma-adjusted colors. When the
@@ -782,6 +792,106 @@ Up to 32 models and 16,380 output vertices per frame are prepared this way,
 using about 0.75 MiB of scratch space allocated on first use plus the
 worker's stack. Models beyond these limits draw serially at the detail level
 already chosen for them.
+
+#### Loading a map
+
+The wall textures of a loading map are
+[examined for shapes](#texture-shapes), and the
+[colors of its models fitted](#model-colors) to their skins, by both threads
+at once. Each takes the next texture, or the next fit, that neither has
+taken; the main thread keeps sound fed while it waits for the worker's
+last. The worker has an examination of its own, the same code with its own
+scratch space, so what comes of it is what one thread gives: the same
+division for every texture and the same color for every corner, which the
+host tests require.
+
+On a development host with two processors free, the renderer's work as
+`e1m1`, `e1m5`, `start` and `e1m6` load takes 24, 15, 21 and 10
+milliseconds where one thread takes 43, 24, 37 and 17, and fitting the
+colors of all 61 models of the shareware episode takes 12 where it took 24:
+about four tenths less of the one and half of the other. Neither is timed
+on the machine. There the examination alone took 3.0 seconds for one map
+before it grew to what it is now, so the same share would be more than a
+second where the textures of a map are all new to it.
+
+#### Wall meshes
+
+Where a second processor is online, the worker also builds the detailed
+meshes: the ordinary finer mesh of a wall, the mesh cut along the shapes of
+its texture, those of doors, platforms and item boxes, and the finer grid
+of water. The coarse mesh that every face must have is still built by the
+main thread, nearly always while the map loads.
+
+- The main thread asks for a mesh when a face first wants one, or wants a
+  finer or a coarser one, and goes on drawing the face with the mesh it
+  has. It takes the new mesh over when the worker has finished it: at the
+  start of the next frame, or in the same frame. Walls that wait for a mesh
+  are drawn last of the walls, when the rest of the world has been ranked
+  and queued, and whatever the worker has finished by then is taken over
+  first. A wall that comes into view is then cut in the frame it is first
+  wanted in, if the worker is quick enough, and in the next if not.
+- No frame waits for the worker, so `xgl_detailbuild` does not apply: that
+  limit keeps building from stalling a frame, and here the building is
+  outside every frame. The worker builds as fast as it can.
+- The worker may have 32 meshes waiting, in hand or finished and not yet
+  taken over. Two of the places are kept for the faces of boxes, which are
+  asked for after the walls. Faces outside the view, which are asked for
+  last, may fill no more than 16, so that the worker is never long at what
+  nobody sees yet when a wall comes into view.
+- A frame's models come first. The worker begins a mesh only when no model
+  is waiting to be prepared, so the models of a frame wait for one mesh at
+  the most.
+- There is one set of scratch space for building a mesh, and the worker
+  holds it for one mesh at a time. The main thread wants it only for the
+  coarse mesh of a face first seen in play, and waits for the worker's
+  mesh in hand to be done.
+- Whatever would change what a mesh is built from first stops the worker's
+  building and throws away what it has in hand: another map, a setting that
+  rebuilds the mesh cache, a texture loaded again, or the reduced images of
+  textures given up for want of memory. The faces ask again.
+- A worker forced on with `xgl_smp 1` where only one processor is online
+  builds no meshes. It would only take turns with the main thread, and hold
+  up frames for meshes that no frame is waiting for. It prepares models and
+  shares the loading of a map as before, and `xgl_detailbuild` applies.
+
+Replayed off the machine with the default settings, on walks through three
+maps and on the three demos. How many meshes the worker of a dual SM61
+finishes while a frame is drawn is not known, so the replay takes a figure
+for it: eight handed over in the frame that asked for them, and the rest by
+the next frame. The last row is the same with none handed over in the
+frame.
+
+| | `e1m1` | `e1m5` | `start` | demos |
+| --- | ---: | ---: | ---: | ---: |
+| Faces with shapes 128 to 768 units off still plain for want of their first cut mesh, one thread | 6.1% | 2.0% | 2.6% | 1.5% |
+| The same, with the worker | 1.0% | 0.9% | 0.5% | 0.8% |
+| The same, with the worker and nothing handed over in the frame | 2.6% | 2.8% | 2.1% | 1.5% |
+| Color error of walls with shapes, of 255, one thread | 7.88 | 6.96 | 6.42 | 6.16, 5.82 |
+| The same, with the worker | 7.70 | 6.95 | 6.32 | 6.18, 5.91 |
+| Wall triangles a frame, one thread | 1419 | 1012 | 868 | 867 |
+| The same, with the worker | 1472 | 999 | 874 | 868 |
+| Detailed meshes built a frame, by the main thread | 2.3 | 2.1 | 1.4 | 1.4 |
+| The same, by the worker instead | 4.1 | 3.3 | 1.9 | 1.6 |
+
+The color errors of the demos are those of `demo1` and `demo3`; `demo2`
+shows no wall with shapes near enough to measure. Walls are cut sooner
+after they come into view, which is what the first rows and the smaller
+error in `e1m1` and `start` show. The worker also builds more: every mesh a
+face asks for, finer or coarser, where one thread builds what
+`xgl_detailbuild` leaves room for. A wall is therefore made coarser as soon
+as the viewer has backed far enough away from it, where one thread often
+left it finer than its distance asked for a while. That is the slightly
+larger error in `demo3`, and the price of it is a wall drawn with the
+triangles its distance pays for and no more.
+
+What a mesh costs the SM61 has not been measured. On the development host
+one takes 9 to 16 microseconds; if the SM61 is the 55 to 80 times slower
+that other work suggests, that is 0.5 to 1.3 milliseconds a mesh. By that
+guess the main thread is spared 1.2 to 3 milliseconds a frame on the walks
+through `e1m1` and 0.7 to 1.8 in the demos, of the 45.7 that a frame of
+`demo1` takes; eight meshes are 4 to 10 milliseconds of the worker's time;
+and the 53 more wall triangles a frame in `e1m1` cost the ZX a quarter to
+half a millisecond. None of this has been timed on the machine.
 
 Measure the benefit on the target with the
 [Sun ZX timedemo comparison](test.md#compare-single-cpu-and-smp-rendering-on-the-sun-zx).

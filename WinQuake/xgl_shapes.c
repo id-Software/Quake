@@ -53,9 +53,28 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "xgl_render.h"
 #include "xgl_audio.h"
+#include "xgl_smp.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* This file is compiled twice. The examination of a texture works in the
+ * static scratch space below, and in more inside its functions, so one copy
+ * of it can examine one texture at a time. On a machine with two processors
+ * the textures of a map are shared out between the main thread and the
+ * worker (XGL_ShapesExamineScheduled), and the worker has a copy of its
+ * own: xgl_shapes_second.c is this file again with XGL_SHAPES_SECOND
+ * defined, which leaves out everything but the examination and gives its
+ * entry another name. Every static in the examination is then there twice
+ * over, and nothing in it is shared but what is said to be. */
+#ifdef XGL_SHAPES_SECOND
+#define XGL_SHAPE_MAKE_TREE xgl_shape_tree_t *XGL_ShapeMakeTreeSecond
+#else
+#define XGL_SHAPE_MAKE_TREE static xgl_shape_tree_t *XGL_ShapeMakeTree
+#endif
+/* A texture's division, complete, from its texels; NULL for one with no
+ * shapes or without memory. The worker's copy. */
+xgl_shape_tree_t *XGL_ShapeMakeTreeSecond(const byte *texels, int width, int height);
 
 /* Largest texture examined, along either side. */
 #define XGL_SHAPE_SIDE 256
@@ -169,8 +188,13 @@ typedef struct {
 
 /* The share of a smooth mesh's error that the pieces of a texture with
  * grain may leave, the grain left out of both; zero to judge no texture
- * that way. Set by XGL_ShapesJudge. */
-static float xgl_shape_grain;
+ * that way. Set by XGL_ShapesJudge, and never while a texture is being
+ * examined: both compilations read the one setting. */
+#ifdef XGL_SHAPES_SECOND
+extern float xgl_shape_grain;
+#else
+float xgl_shape_grain;
+#endif
 
 static struct {
     int width, height, count;
@@ -199,6 +223,7 @@ static struct {
 /* The spans of a part, one for each row of the texture. */
 #define XGL_SHAPE_SPANS(part) (xgl_shape.span + (part) * xgl_shape.height)
 
+#ifndef XGL_SHAPES_SECOND
 typedef struct {
     /* The texture's revision when it was examined; zero for one that has
      * not been. */
@@ -220,6 +245,10 @@ typedef struct {
 /* Indexed by texture number less one. */
 static xgl_shape_entry_t *xgl_shape_entries;
 static int xgl_shape_examined, xgl_shape_found;
+/* How many textures are put down to be examined together: see
+ * XGL_ShapesSchedule. */
+static int xgl_shape_scheduled_count;
+#endif
 
 static int XGL_ShapeColorNodes(const xgl_shape_tree_t *tree, const byte *texels,
                                byte *colors, xgl_shape_shade_t *shades);
@@ -1388,12 +1417,17 @@ static void XGL_ShapeRuns (xgl_shape_tree_t *tree, const byte *parted)
     }
 }
 
+#ifndef XGL_SHAPES_SECOND
+static xgl_shape_tree_t *XGL_ShapeMakeTree(const byte *texels, int width, int height);
+
 /* A division is going away: nothing may point at it any longer. Which
  * division each animated texture is cut along is worked out again. */
 static void XGL_ShapeForget (xgl_shape_entry_t *entry)
 {
     xgl_shape_entry_t *other;
     int i;
+    /* The worker may be cutting a wall along it. */
+    if (entry->tree) XGL_WorldBuildsStop();
     for (i = 0, other = xgl_shape_entries; i < XGL_SHAPE_TEXTURES; ++i, ++other) {
         other->resolved = 0;
         other->wall = NULL;
@@ -1418,6 +1452,8 @@ void XGL_ShapesClear (void)
 {
     xgl_shape_entry_t *entry;
     int i;
+    /* The worker may be cutting a wall along one of them. */
+    XGL_WorldBuildsStop();
     if (xgl_shape_entries)
         for (i = 0, entry = xgl_shape_entries; i < XGL_SHAPE_TEXTURES; ++i, ++entry) {
             if (entry->tree) {
@@ -1432,6 +1468,8 @@ void XGL_ShapesClear (void)
     free(xgl_shape_entries);
     xgl_shape_entries = NULL;
     xgl_shape_examined = xgl_shape_found = 0;
+    /* What was put down to be examined named those records. */
+    xgl_shape_scheduled_count = 0;
 }
 
 /* How textures with grain are judged from now on: see XGL_ShapeBetter. At
@@ -1474,17 +1512,26 @@ void XGL_ShapesCount (int *examined, int *shaped)
     if (shaped) *shaped = xgl_shape_found;
 }
 
-/* A texture's record with its own division up to date, examining it if it
- * has not been or has been loaded again since; NULL for one that is no
+/* A texture that is to be examined: its record, its texels, and the
+ * division when that has been made. */
+typedef struct {
+    xgl_shape_entry_t *entry;
+    const byte *texels;
+    int width, height;
+    xgl_shape_tree_t *tree;
+} xgl_shape_work_t;
+
+/* A texture's record, up to date but for its own division if it has not
+ * been examined, or has been loaded again since: `work` then says what is
+ * to be examined, and has no record otherwise. NULL for one that is no
  * texture. */
-static xgl_shape_entry_t *XGL_ShapeEntry (texture_t *texture)
+static xgl_shape_entry_t *XGL_ShapeEntryBegin (texture_t *texture, xgl_shape_work_t *work)
 {
     xgl_shape_entry_t *entry;
-    xgl_shape_tree_t *tree;
     const byte *texels;
-    byte parted[XGL_SHAPE_PIECES];
     unsigned int revision;
     int id, width, height;
+    memset(work, 0, sizeof(*work));
     if (!texture) return NULL;
     id = texture->gl_texturenum;
     if (id <= 0 || id > XGL_SHAPE_TEXTURES) return NULL;
@@ -1503,25 +1550,31 @@ static xgl_shape_entry_t *XGL_ShapeEntry (texture_t *texture)
     if (!texels || width > XGL_SHAPE_SIDE || height > XGL_SHAPE_SIDE ||
         width < 4 * XGL_SHAPE_LEAST || height < 4 * XGL_SHAPE_LEAST) return entry;
     ++xgl_shape_examined;
-    tree = (xgl_shape_tree_t *)calloc(1, sizeof(*tree));
-    if (!tree) return entry;
-    tree->nodes = XGL_ShapeAnalyse(texels, width, height, tree->origin, &tree->count, &tree->colors, parted);
-    if (!tree->nodes) {
-        free(tree);
-        return entry;
-    }
-    tree->width = width; tree->height = height;
-    tree->area = XGL_ShapeArea(width, height);
-    XGL_ShapeRuns(tree, parted);
-    /* How each piece's color runs across it. Without memory for that the
-     * pieces are each of one color. */
-    tree->shades = (xgl_shape_shade_t *)malloc((size_t)tree->count * sizeof(*tree->shades));
-    if (tree->shades && !XGL_ShapeColorNodes(tree, texels, NULL, tree->shades)) {
-        free(tree->shades);
-        tree->shades = NULL;
-    }
-    entry->tree = tree;
+    work->entry = entry;
+    work->texels = texels; work->width = width; work->height = height;
+    return entry;
+}
+
+/* The division made for it, if any, is the texture's from now. */
+static void XGL_ShapeEntryEnd (xgl_shape_work_t *work)
+{
+    if (!work->entry || !work->tree) return;
+    work->entry->tree = work->tree;
     ++xgl_shape_found;
+}
+
+/* A texture's record with its own division up to date, examining it if it
+ * has not been or has been loaded again since; NULL for one that is no
+ * texture. */
+static xgl_shape_entry_t *XGL_ShapeEntry (texture_t *texture)
+{
+    xgl_shape_work_t work;
+    xgl_shape_entry_t *entry;
+    entry = XGL_ShapeEntryBegin(texture, &work);
+    if (work.entry) {
+        work.tree = XGL_ShapeMakeTree(work.texels, work.width, work.height);
+        XGL_ShapeEntryEnd(&work);
+    }
     return entry;
 }
 
@@ -1580,6 +1633,51 @@ xgl_shape_tree_t *XGL_TextureShapes (texture_t *texture)
     }
     return entry->wall;
 }
+
+/* The textures of a map are examined together as it loads: each is put
+ * down here first, with every frame of its animation, and then all that
+ * have not been examined are, on the main thread and on the worker at once
+ * where there is one, each taking the next texture in turn. What comes of
+ * it is exactly what examining them one after another gives; a texture put
+ * down twice, or known already, costs nothing. */
+#define XGL_SHAPE_SCHEDULED 512
+static xgl_shape_work_t xgl_shape_scheduled[XGL_SHAPE_SCHEDULED];
+
+void XGL_ShapesSchedule (texture_t *texture)
+{
+    texture_t *frames[XGL_SHAPE_FRAMES];
+    xgl_shape_work_t *work;
+    int i, count;
+    if (!texture) return;
+    frames[0] = texture; count = 1;
+    if (texture->anim_total) {
+        count = XGL_ShapeSequence(texture, frames, 0);
+        if (texture->alternate_anims) count = XGL_ShapeSequence(texture->alternate_anims, frames, count);
+    }
+    for (i = 0; i < count; ++i) {
+        /* With no room to put more down they are examined when asked for. */
+        if (xgl_shape_scheduled_count == XGL_SHAPE_SCHEDULED) return;
+        work = &xgl_shape_scheduled[xgl_shape_scheduled_count];
+        XGL_ShapeEntryBegin(frames[i], work);
+        if (work->entry) ++xgl_shape_scheduled_count;
+    }
+}
+
+static void XGL_ShapeExamineOne (void *context, int index, int second)
+{
+    xgl_shape_work_t *work = (xgl_shape_work_t *)context + index;
+    work->tree = second ? XGL_ShapeMakeTreeSecond(work->texels, work->width, work->height) :
+                          XGL_ShapeMakeTree(work->texels, work->width, work->height);
+}
+
+void XGL_ShapesExamineScheduled (void)
+{
+    int i;
+    XGL_SMPShare(XGL_ShapeExamineOne, xgl_shape_scheduled, xgl_shape_scheduled_count);
+    for (i = 0; i < xgl_shape_scheduled_count; ++i) XGL_ShapeEntryEnd(&xgl_shape_scheduled[i]);
+    xgl_shape_scheduled_count = 0;
+}
+#endif /* !XGL_SHAPES_SECOND */
 
 /* Which side of a node's cut a texel lies on. */
 static int XGL_ShapeTexelSide (const xgl_shape_node_t *node, int tx, int ty)
@@ -1729,6 +1827,34 @@ static int XGL_ShapeColorNodes (const xgl_shape_tree_t *tree, const byte *texels
     return 1;
 }
 
+/* The whole examination of one texture: its division, where the steps of
+ * detail may end among the cuts, and how each part's color runs. Nothing
+ * of it is kept anywhere but in what is returned. */
+XGL_SHAPE_MAKE_TREE (const byte *texels, int width, int height)
+{
+    xgl_shape_tree_t *tree;
+    byte parted[XGL_SHAPE_PIECES];
+    tree = (xgl_shape_tree_t *)calloc(1, sizeof(*tree));
+    if (!tree) return NULL;
+    tree->nodes = XGL_ShapeAnalyse(texels, width, height, tree->origin, &tree->count, &tree->colors, parted);
+    if (!tree->nodes) {
+        free(tree);
+        return NULL;
+    }
+    tree->width = width; tree->height = height;
+    tree->area = XGL_ShapeArea(width, height);
+    XGL_ShapeRuns(tree, parted);
+    /* How each piece's color runs across it. Without memory for that the
+     * pieces are each of one color. */
+    tree->shades = (xgl_shape_shade_t *)malloc((size_t)tree->count * sizeof(*tree->shades));
+    if (tree->shades && !XGL_ShapeColorNodes(tree, texels, NULL, tree->shades)) {
+        free(tree->shades);
+        tree->shades = NULL;
+    }
+    return tree;
+}
+
+#ifndef XGL_SHAPES_SECOND
 /* A texture's record for a division, with the texture's colors over that
  * division worked out if they can be: NULL where the texture does not fit
  * the division. own says whether the division was made from this texture
@@ -2327,3 +2453,4 @@ int XGL_ShapePiece (int index, xgl_shape_piece_t *piece)
     }
     return 1;
 }
+#endif /* !XGL_SHAPES_SECOND */

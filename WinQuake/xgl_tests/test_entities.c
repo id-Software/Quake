@@ -72,6 +72,18 @@ static struct {
 
 int XGL_SMPActive(void) { return smp_active; }
 
+/* Shared work is done here in turn: as the main thread's, or as the
+ * worker's where the test says so. */
+static int share_calls, share_second;
+void XGL_SMPShare(void (*function)(void *context, int index, int second), void *context, int count)
+{
+    int i;
+    for (i = 0; i < count; ++i) {
+        ++share_calls;
+        function(context, i, share_second);
+    }
+}
+
 int XGL_SMPSubmit(void (*run)(void *), void *arg)
 {
     assert(!worker_running && run);
@@ -325,12 +337,16 @@ qboolean XGL_SampleTextureIndex(int material, float s, float t, int *result)
 
 /* A skin's texels, for fitting a model's colors to: none of a skin with
  * holes. */
-static int texel_calls, texel_material;
+/* The skins whose texels were handed out and have not had a fit made of
+ * them yet, oldest first: a map's fits are asked for together and then
+ * made together, in the same order. */
+#define TEXEL_QUEUE 1024
+static int texel_calls, texel_queue[TEXEL_QUEUE], texel_asked, texel_fitted;
 const byte *XGL_TextureTexels(int material, int *width, int *height)
 {
     ++texel_calls;
-    texel_material = material;
     if (material <= 0 || !material_revision || coverage_mode) return NULL;
+    texel_queue[texel_asked++ % TEXEL_QUEUE] = material;
     *width = *height = 16;
     return material_pixels;
 }
@@ -364,11 +380,13 @@ int XGL_AliasFit(const int *commands, int vertices, int depth,
                (const byte *)commands >= fit_other_storage + sizeof(alias_storage.bytes));
     }
     if (fit_calls < FIT_LOG) {
-        fit_log[fit_calls].material = texel_material;
+        assert(texel_fitted < texel_asked);
+        fit_log[fit_calls].material = texel_queue[texel_fitted % TEXEL_QUEUE];
         fit_log[fit_calls].depth = depth;
         fit_log[fit_calls].faces = faces;
         fit_log[fit_calls].translated = translation != NULL;
     }
+    ++texel_fitted;
     if (translation) memcpy(fit_translation, translation, 256);
     ++fit_calls;
     if (fit_fail) return 0;
@@ -464,7 +482,8 @@ static void reset_test(void)
     xgl_flame_subdivide.value = 2;
     /* Corners have the texels under them except in the test of fitting. */
     xgl_alias_fit.value = 0;
-    texel_calls = texel_material = fit_calls = fit_fail = console_lines = 0;
+    texel_calls = texel_asked = texel_fitted = fit_calls = fit_fail = console_lines = 0;
+    share_calls = share_second = 0;
     fit_vertices = 3;
     fit_other_storage = NULL;
     xgl_sprite_cells.value = 2;
@@ -882,6 +901,20 @@ static void test_alias_fit(void)
     assert(fit_log[0].material == 10 && fit_log[0].depth == 0 && fit_log[0].faces == 1);
     assert(fit_log[1].material == 10 && fit_log[1].depth == 1 && fit_log[1].faces == 4);
     assert(!fit_log[0].translated && !fit_log[1].translated);
+    /* They are made as work that a second processor may share: each is put
+     * down first, after the texels of its skin are had, and all are made
+     * together. Whichever thread makes one, it is the same fit. */
+    assert(share_calls == 2 && texel_calls == 2 && texel_asked == 2 && texel_fitted == 2);
+    XGL_EntitiesShutdown();
+    fit_calls = share_calls = 0;
+    share_second = 1;
+    XGL_AliasNewMap();
+    share_second = 0;
+    assert(fit_calls == 2 && share_calls == 2 && xgl_alias_fit_count == 2);
+    assert(fit_log[0].depth == 0 && fit_log[1].depth == 1);
+    /* Loaded again, the map finds them made: nothing is put down. */
+    XGL_AliasNewMap();
+    assert(fit_calls == 2 && share_calls == 2 && xgl_alias_fit_count == 2);
 
     /* A model then drawn has those colors, corner for corner, with no
      * texel read and nothing fitted: when its colors are first kept, and

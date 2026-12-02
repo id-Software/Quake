@@ -2,6 +2,7 @@
  * here draws or measures time. */
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,15 +11,19 @@ static void *fit_test_malloc(size_t bytes);
 #include "../xgl_aliasfit.c"
 #undef malloc
 
+/* What is counted here is counted of the main thread's calls: one test has
+ * a second thread fitting at the same time. */
+static pthread_t main_thread;
 static int allocation_fail_after = -1, allocations, audio_updates;
 static void *fit_test_malloc(size_t bytes)
 {
+    if (!pthread_equal(pthread_self(), main_thread)) return malloc(bytes);
     ++allocations;
     if (allocation_fail_after == 0) return NULL;
     if (allocation_fail_after > 0) --allocation_fail_after;
     return malloc(bytes);
 }
-void XGL_AudioUpdate(void) { ++audio_updates; }
+void XGL_AudioUpdate(void) { if (pthread_equal(pthread_self(), main_thread)) ++audio_updates; }
 
 #define SKIN 64
 /* How near the least misfit there could be a fit must come. */
@@ -578,8 +583,47 @@ static void test_repeatable(void)
     assert(!memcmp(first, fitted, sizeof(first)));
 }
 
+/* A fit keeps nothing between calls and nothing of its own outside them:
+ * two threads may each make one at the same time, as the main thread and
+ * the worker do when a map loads, and each comes out as it does alone. */
+static byte both_wanted[3][MOST_FACES * 3], both_made[2][3][MOST_FACES * 3];
+static void *fit_each_depth(void *argument)
+{
+    int second = argument != NULL, round, depth, i;
+    for (round = 0; round < 20; ++round)
+        for (i = 0; i < 3; ++i) {
+            /* The two go through the depths in opposite orders. */
+            depth = second ? 2 - i : i;
+            assert(XGL_AliasFit(commands, command_vertices, depth, skin, SKIN, SKIN, NULL, palette,
+                                both_made[second][depth], command_faces << (2 * depth)));
+        }
+    return NULL;
+}
+
+static void test_two_at_once(void)
+{
+    pthread_t thread;
+    int x, y, depth, worker = 1;
+    row_of_quads();
+    for (y = 0; y < 16; ++y)
+        for (x = 0; x < SKIN; ++x) skin[y * SKIN + x] = (byte)(40 + ((x * 29 + y * 53) % 97));
+    for (depth = 0; depth < 3; ++depth) {
+        assert(fit(depth));
+        memcpy(both_wanted[depth], fitted, sizeof(both_wanted[depth]));
+    }
+    assert(memcmp(both_wanted[0], both_wanted[1], (size_t)command_faces * 3));
+    assert(!pthread_create(&thread, NULL, fit_each_depth, &worker));
+    fit_each_depth(NULL);
+    assert(!pthread_join(thread, NULL));
+    for (depth = 0; depth < 3; ++depth) {
+        assert(!memcmp(both_made[0][depth], both_wanted[depth], (size_t)(command_faces << (2 * depth)) * 3));
+        assert(!memcmp(both_made[1][depth], both_wanted[depth], (size_t)(command_faces << (2 * depth)) * 3));
+    }
+}
+
 int main(void)
 {
+    main_thread = pthread_self();
     test_plain_skin();
     test_speck();
     test_band_of_light();
@@ -590,6 +634,7 @@ int main(void)
     test_thin();
     test_refusals();
     test_repeatable();
-    puts("XGL model color fit: least misfit to the skin, order, own colors, translation, repeats and refusals passed");
+    test_two_at_once();
+    puts("XGL model color fit: least misfit to the skin, order, own colors, translation, repeats, refusals and two at once passed");
     return 0;
 }

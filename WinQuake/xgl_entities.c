@@ -513,14 +513,16 @@ static const byte *XGL_AliasFitIndices(const xgl_alias_fit_t *fit)
     return fit->block + (fit->translated ? XGL_ALIAS_FIT_TRANSLATION : 0);
 }
 
-/* Room for one more of this size: the least lately used of those that may
- * give way go first. */
-static int XGL_AliasFitRoom(size_t bytes)
+/* Room for one more of this size, beside `waiting` others that have room
+ * already and are yet to be kept, of `waiting_bytes` in all: the least
+ * lately used of those that may give way go first. */
+static int XGL_AliasFitRoomBeside(size_t bytes, int waiting, size_t waiting_bytes)
 {
     int i, oldest;
-    if (bytes > XGL_ALIAS_FIT_BYTES) return 0;
-    while (xgl_alias_fit_count == XGL_ALIAS_FIT_SLOTS ||
-           bytes > XGL_ALIAS_FIT_BYTES - xgl_alias_fit_bytes) {
+    if (bytes > XGL_ALIAS_FIT_BYTES || waiting_bytes > XGL_ALIAS_FIT_BYTES - bytes ||
+        waiting >= XGL_ALIAS_FIT_SLOTS) return 0;
+    while (xgl_alias_fit_count >= XGL_ALIAS_FIT_SLOTS - waiting ||
+           xgl_alias_fit_bytes > XGL_ALIAS_FIT_BYTES - bytes - waiting_bytes) {
         oldest = -1;
         for (i = 0; i < xgl_alias_fit_count; ++i)
             if (xgl_alias_fits[i].used <= xgl_alias_fit_map &&
@@ -529,6 +531,49 @@ static int XGL_AliasFitRoom(size_t bytes)
         XGL_FreeAliasFit(oldest);
     }
     return 1;
+}
+
+static int XGL_AliasFitRoom(size_t bytes)
+{
+    return XGL_AliasFitRoomBeside(bytes, 0, 0);
+}
+
+/* The record of a fit, if there is one: of this skin, as it now is, to
+ * commands of this length and hash at this depth, drawn in these colors. */
+static xgl_alias_fit_t *XGL_AliasFitFind(int material, unsigned int revision, int depth,
+                                         unsigned int hash, int words, int triangles,
+                                         const byte *translation)
+{
+    xgl_alias_fit_t *fit;
+    int i;
+    for (i = 0, fit = xgl_alias_fits; i < xgl_alias_fit_count; ++i, ++fit) {
+        if (fit->material != material || fit->revision != revision || fit->depth != depth ||
+            fit->command_hash != hash || fit->command_words != words ||
+            fit->triangle_count != triangles || fit->translated != (translation != NULL)) continue;
+        if (translation && memcmp(fit->block, translation, XGL_ALIAS_FIT_TRANSLATION)) continue;
+        return fit;
+    }
+    return NULL;
+}
+
+/* Keep what was made of a fit: its block, which may be NULL, and whether
+ * a fit could be made. That none could is kept too, and not tried again.
+ * There is room for it: see XGL_AliasFitRoom. */
+static xgl_alias_fit_t *XGL_AliasFitRecord(int material, unsigned int revision, int depth,
+                                           unsigned int hash, int words, int triangles,
+                                           int translated, byte *block, size_t bytes, int fitted)
+{
+    xgl_alias_fit_t *fit;
+    fit = &xgl_alias_fits[xgl_alias_fit_count++];
+    memset(fit, 0, sizeof(*fit));
+    fit->material = material; fit->revision = revision; fit->depth = depth;
+    fit->command_hash = hash; fit->command_words = words; fit->triangle_count = triangles;
+    fit->translated = translated; fit->fitted = fitted;
+    fit->block = block; fit->bytes = block ? bytes : 0;
+    fit->used = ++xgl_alias_fit_used;
+    xgl_alias_fit_bytes += fit->bytes;
+    if (fitted) ++xgl_alias_fits_made;
+    return fit;
 }
 
 /* The fit of a skin to a model's commands at one depth, made now if it has
@@ -544,12 +589,9 @@ static const byte *XGL_AliasFitted(const int *commands, int vertices, int materi
     const byte *texels;
     byte *block;
     size_t bytes;
-    int i, width, height, fitted;
-    for (i = 0, fit = xgl_alias_fits; i < xgl_alias_fit_count; ++i, ++fit) {
-        if (fit->material != material || fit->revision != revision || fit->depth != depth ||
-            fit->command_hash != hash || fit->command_words != words ||
-            fit->triangle_count != triangles || fit->translated != (translation != NULL)) continue;
-        if (translation && memcmp(fit->block, translation, XGL_ALIAS_FIT_TRANSLATION)) continue;
+    int width, height, fitted;
+    fit = XGL_AliasFitFind(material, revision, depth, hash, words, triangles, translation);
+    if (fit) {
         fit->used = ++xgl_alias_fit_used;
         return XGL_AliasFitIndices(fit);
     }
@@ -564,17 +606,8 @@ static const byte *XGL_AliasFitted(const int *commands, int vertices, int materi
         if (translation) memcpy(block, translation, XGL_ALIAS_FIT_TRANSLATION);
         else if (!fitted) { free(block); block = NULL; }
     } else if (translation) return NULL;
-    /* That none could be made is kept too, and not tried again. */
-    fit = &xgl_alias_fits[xgl_alias_fit_count++];
-    memset(fit, 0, sizeof(*fit));
-    fit->material = material; fit->revision = revision; fit->depth = depth;
-    fit->command_hash = hash; fit->command_words = words; fit->triangle_count = triangles;
-    fit->translated = translation != NULL; fit->fitted = fitted;
-    fit->block = block; fit->bytes = block ? bytes : 0;
-    fit->used = ++xgl_alias_fit_used;
-    xgl_alias_fit_bytes += fit->bytes;
-    if (fitted) ++xgl_alias_fits_made;
-    return XGL_AliasFitIndices(fit);
+    return XGL_AliasFitIndices(XGL_AliasFitRecord(material, revision, depth, hash, words, triangles,
+                                                  translation != NULL, block, bytes, fitted));
 }
 
 /* What a sampled-color entry about to be filled is to be filled from: the
@@ -593,18 +626,73 @@ static const byte *XGL_AliasFitFor(const xgl_alias_cache_t *cache, int vertices)
  * at: the weapons in hand at theirs, and the others at any that the
  * triangle allowance leaves them. Those made for a map before are kept
  * where the skin is still the same, and cost nothing here. */
+/* The fits a loading map wants made: put down for all its models first,
+ * then made together, on the main thread and on the worker at once where
+ * there is one, and then kept, in the order they were put down. A fit is
+ * worked out from a copy of the model's commands and from the skin's
+ * texels, neither of which sound can move, and keeps nothing between
+ * calls, so two can be made at a time. One is put down only when there is
+ * room to keep it, beside those put down before it: none is made for
+ * nothing. */
+#define XGL_ALIAS_FIT_WORK 512
+typedef struct {
+    const int *commands;
+    const byte *texels;
+    int vertices, material, depth, words, triangles, width, height, fitted;
+    unsigned int revision, hash;
+    byte *block;
+} xgl_alias_fit_work_t;
+static xgl_alias_fit_work_t xgl_alias_fit_work[XGL_ALIAS_FIT_WORK];
+
+static void XGL_AliasFitOne(void *context, int index, int second)
+{
+    xgl_alias_fit_work_t *work = (xgl_alias_fit_work_t *)context + index;
+    (void)second;
+    work->block = (byte *)malloc((size_t)work->triangles * 3);
+    work->fitted = work->block && work->texels &&
+        XGL_AliasFit(work->commands, work->vertices, work->depth, work->texels, work->width,
+                     work->height, NULL, xgl_palette, work->block, work->triangles);
+    if (!work->fitted) {
+        free(work->block);
+        work->block = NULL;
+    }
+}
+
+/* Make the fits put down, and keep them as XGL_AliasFitted would have. */
+static void XGL_AliasFitWork(int count)
+{
+    xgl_alias_fit_work_t *work;
+    size_t bytes;
+    int i;
+    XGL_SMPShare(XGL_AliasFitOne, xgl_alias_fit_work, count);
+    for (i = 0, work = xgl_alias_fit_work; i < count; ++i, ++work) {
+        bytes = (size_t)work->triangles * 3;
+        if (XGL_AliasFitFind(work->material, work->revision, work->depth, work->hash, work->words,
+                             work->triangles, NULL) || !XGL_AliasFitRoom(bytes)) {
+            free(work->block);
+            continue;
+        }
+        XGL_AliasFitRecord(work->material, work->revision, work->depth, work->hash, work->words,
+                           work->triangles, 0, work->block, bytes, work->fitted);
+    }
+}
+
 void XGL_AliasNewMap(void)
 {
+    static int *copies[MAX_MODELS];
     model_t *model;
     aliashdr_t *header;
     const xgl_alias_identity_t *identity;
     const int *commands, *cursor;
+    xgl_alias_fit_t *fit;
+    xgl_alias_fit_work_t *work;
     int *copy;
     double start;
     unsigned int hash, revision;
     int materials[MAX_SKINS * 4];
     int i, j, k, count, consumed, words, triangles, vertices, skins, material_count;
-    int depth, deepest, weapon, budget, before;
+    int depth, deepest, weapon, budget, before, copy_count, work_count;
+    size_t work_bytes;
     for (i = xgl_alias_fit_count - 1; i >= 0; --i)
         if (XGL_TextureRevision(xgl_alias_fits[i].material) != xgl_alias_fits[i].revision)
             XGL_FreeAliasFit(i);
@@ -613,6 +701,8 @@ void XGL_AliasNewMap(void)
     before = xgl_alias_fits_made;
     start = Sys_FloatTime();
     budget = XGL_EntitySetting(xgl_entity_triangles.value, 0, 32768);
+    copy_count = work_count = 0;
+    work_bytes = 0;
     for (i = 1; i < MAX_MODELS && (model = cl.model_precache[i]) != NULL; ++i) {
         if (model->type != mod_alias) continue;
         copy = NULL;
@@ -668,13 +758,37 @@ void XGL_AliasNewMap(void)
             if (depth && !weapon && triangles * ((1 << (2 * depth)) - 1) > budget) continue;
             for (j = 0; j < material_count; ++j) {
                 revision = XGL_TextureRevision(materials[j]);
-                if (revision)
-                    XGL_AliasFitted(copy, vertices, materials[j], revision, depth, hash, words,
-                                    triangles << (2 * depth), NULL);
+                if (!revision) continue;
+                /* One made for a map before is this map's as well. */
+                fit = XGL_AliasFitFind(materials[j], revision, depth, hash, words,
+                                       triangles << (2 * depth), NULL);
+                if (fit) {
+                    fit->used = ++xgl_alias_fit_used;
+                    continue;
+                }
+                if (work_count == XGL_ALIAS_FIT_WORK) {
+                    /* No room to put more down: those so far are made. */
+                    XGL_AliasFitWork(work_count);
+                    work_count = 0;
+                    work_bytes = 0;
+                }
+                /* Like XGL_AliasFitted, which makes none it cannot keep. */
+                if (!XGL_AliasFitRoomBeside((size_t)(triangles << (2 * depth)) * 3,
+                                            work_count, work_bytes)) continue;
+                work_bytes += (size_t)(triangles << (2 * depth)) * 3;
+                work = &xgl_alias_fit_work[work_count++];
+                memset(work, 0, sizeof(*work));
+                work->commands = copy; work->vertices = vertices;
+                work->material = materials[j]; work->revision = revision;
+                work->depth = depth; work->hash = hash; work->words = words;
+                work->triangles = triangles << (2 * depth);
+                work->texels = XGL_TextureTexels(materials[j], &work->width, &work->height);
             }
         }
-        free(copy);
+        copies[copy_count++] = copy;
     }
+    XGL_AliasFitWork(work_count);
+    for (i = 0; i < copy_count; ++i) free(copies[i]);
     xgl_alias_fit_map = ~0U;
     if (xgl_alias_fits_made != before)
         Con_Printf("XGL: model colors fitted to skins: %d in %.1f s\n",

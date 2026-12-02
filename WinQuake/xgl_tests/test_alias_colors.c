@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include "../xgl_entities.c"
 
+/* Nothing is built by any worker here. */
+static int builds_stopped;
+void XGL_WorldBuildsStop(void) { ++builds_stopped; }
+
 vec3_t r_origin;
 
 #define TEST_TRIANGLES 256

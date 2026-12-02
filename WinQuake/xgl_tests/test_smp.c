@@ -106,6 +106,22 @@ void XGL_ProfileSMPWork(unsigned long jobs, double seconds)
     reported_jobs += jobs;
 }
 
+/* Sound, serviced by a main thread that waits for shared work to end. */
+static int audio_updates;
+void XGL_AudioUpdate(void)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    ++audio_updates;
+}
+
+static unsigned long reported_background;
+void XGL_ProfileSMPBackground(unsigned long jobs, double seconds)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(seconds >= 0);
+    reported_background += jobs;
+}
+
 static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
 static int entered, released;
@@ -181,6 +197,400 @@ static void test_queue(void)
     assert(!XGL_SMPTake(&taken_function, &taken_argument));
 }
 
+/* What ran, in the order it ran: a letter for the kind of job and its number. */
+static char ran_log[256];
+static int ran_count;
+static void note_ran(char kind, int number)
+{
+    pthread_mutex_lock(&gate_mutex);
+    assert(ran_count + 2 < (int)sizeof(ran_log));
+    ran_log[ran_count++] = kind;
+    ran_log[ran_count++] = (char)('0' + number);
+    ran_log[ran_count] = 0;
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+/* How much has run, and whether it is just this. */
+static int ran_length(void)
+{
+    int length;
+    pthread_mutex_lock(&gate_mutex);
+    length = ran_count;
+    pthread_mutex_unlock(&gate_mutex);
+    return length;
+}
+
+static int ran_is(const char *wanted)
+{
+    int same;
+    pthread_mutex_lock(&gate_mutex);
+    same = !strcmp(ran_log, wanted);
+    pthread_mutex_unlock(&gate_mutex);
+    return same;
+}
+
+static void ran_clear(void)
+{
+    pthread_mutex_lock(&gate_mutex);
+    ran_count = 0;
+    ran_log[0] = 0;
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+static void frame_job(void *value)
+{
+    assert(XGL_SMPOnWorker() && !pthread_equal(pthread_self(), owner));
+    note_ran('f', *(int *)value);
+}
+
+static void background_job(void *value)
+{
+    assert(XGL_SMPOnWorker() && !pthread_equal(pthread_self(), owner));
+    note_ran('b', *(int *)value);
+}
+
+/* A job that waits at the gate, and says when it has left. */
+static int hold_left;
+static void hold_job(void *value)
+{
+    hold_worker(NULL);
+    pthread_mutex_lock(&gate_mutex);
+    hold_left = 1;
+    pthread_mutex_unlock(&gate_mutex);
+    (void)value;
+}
+
+static void wait_entered(void)
+{
+    pthread_mutex_lock(&gate_mutex);
+    while (!entered) pthread_cond_wait(&gate_changed, &gate_mutex);
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+static void open_gate(void)
+{
+    pthread_mutex_lock(&gate_mutex);
+    released = 1;
+    pthread_cond_broadcast(&gate_changed);
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+static void close_gate(void)
+{
+    pthread_mutex_lock(&gate_mutex);
+    entered = released = hold_left = 0;
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+/* Opens the gate a little later, for a main thread that is itself waiting. */
+static void *open_gate_later(void *unused)
+{
+    (void)unused;
+    usleep(20000);
+    open_gate();
+    return NULL;
+}
+
+/* The next finished background job, waited for. */
+static void *collect_eventually(void)
+{
+    void *argument;
+    while ((argument = XGL_SMPBackgroundFinished()) == NULL) sched_yield();
+    return argument;
+}
+
+static void test_background(void)
+{
+    static int numbers[XGL_SMP_BACKGROUND + 4];
+    static int marker;
+    void (*taken_function)(void *);
+    void *taken_argument;
+    pthread_t opener;
+    int i, accepted, left;
+    for (i = 0; i < XGL_SMP_BACKGROUND + 4; ++i) numbers[i] = i;
+    assert(XGL_SMPActive() && !XGL_SMPOnWorker());
+    assert(!XGL_SMPBackgroundFinished());
+    assert(!XGL_SMPBackgroundSubmit(NULL, &marker) && !XGL_SMPBackgroundSubmit(background_job, NULL));
+
+    /* A frame's jobs come first: with the worker held, background jobs are
+     * submitted and then a frame's; the frame's run before any of them. Wait
+     * returns when the frame's are done, whatever the background ones are
+     * doing, and Take finds nothing of theirs to take. */
+    close_gate();
+    ran_clear();
+    detail_enabled = 1;
+    submit_eventually(hold_worker, NULL);
+    wait_entered();
+    for (i = 0; i < 4; ++i) assert(XGL_SMPBackgroundSubmit(background_job, &numbers[i]));
+    assert(!XGL_SMPTake(&taken_function, &taken_argument));
+    for (i = 0; i < 3; ++i) assert(XGL_SMPSubmit(frame_job, &numbers[i]));
+    open_gate();
+    XGL_SMPWait();
+    pthread_mutex_lock(&gate_mutex);
+    assert(ran_count >= 6 && !strncmp(ran_log, "f0f1f2", 6));
+    pthread_mutex_unlock(&gate_mutex);
+    /* They finish in the order submitted, and are collected so, once each. */
+    for (i = 0; i < 4; ++i) assert(collect_eventually() == &numbers[i]);
+    assert(!XGL_SMPBackgroundFinished());
+    assert(ran_is("f0f1f2b0b1b2b3"));
+    assert(reported_background == 4);
+    detail_enabled = 0;
+
+    /* Wait does not wait for a background job, and Take does not take one. */
+    close_gate();
+    assert(XGL_SMPBackgroundSubmit(hold_job, &marker));
+    wait_entered();
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[5]));
+    XGL_SMPWait();
+    assert(!XGL_SMPTake(&taken_function, &taken_argument));
+    pthread_mutex_lock(&gate_mutex);
+    left = hold_left;
+    pthread_mutex_unlock(&gate_mutex);
+    assert(!left);
+    /* There is room for so many, waiting, running and finished together. */
+    accepted = 2;
+    while (XGL_SMPBackgroundSubmit(background_job, &numbers[accepted])) ++accepted;
+    assert(accepted == XGL_SMP_BACKGROUND);
+    open_gate();
+    assert(collect_eventually() == &marker);
+    assert(collect_eventually() == &numbers[5]);
+    /* Those finished and not collected still take up their places. */
+    for (;;) {
+        pthread_mutex_lock(&xgl_smp_mutex);
+        left = xgl_smp_background_count + xgl_smp_background_running;
+        pthread_mutex_unlock(&xgl_smp_mutex);
+        if (!left) break;
+        sched_yield();
+    }
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[0]));
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[1]));
+    assert(!XGL_SMPBackgroundSubmit(background_job, &numbers[2]));
+    for (i = 2; i < XGL_SMP_BACKGROUND; ++i) assert(collect_eventually() == &numbers[i]);
+    assert(collect_eventually() == &numbers[0] && collect_eventually() == &numbers[1]);
+    assert(!XGL_SMPBackgroundFinished());
+
+    /* Stop takes back what has not started, waits for the one in progress
+     * and forgets what had finished. */
+    close_gate();
+    ran_clear();
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[7]));
+    assert(collect_eventually() == &numbers[7]);
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[8]));
+    while (ran_length() < 4) sched_yield();
+    assert(XGL_SMPBackgroundSubmit(hold_job, &marker));
+    wait_entered();
+    for (i = 0; i < 3; ++i) assert(XGL_SMPBackgroundSubmit(background_job, &numbers[i]));
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    XGL_SMPBackgroundStop();
+    pthread_mutex_lock(&gate_mutex);
+    left = hold_left;
+    pthread_mutex_unlock(&gate_mutex);
+    assert(left);
+    pthread_join(opener, NULL);
+    assert(!XGL_SMPBackgroundFinished());
+    usleep(2000);
+    assert(!XGL_SMPBackgroundFinished() && ran_is("b7b8"));
+    /* With nothing to stop it returns at once, and others may follow. */
+    XGL_SMPBackgroundStop();
+    assert(XGL_SMPBackgroundSubmit(background_job, &numbers[9]));
+    assert(collect_eventually() == &numbers[9]);
+    assert(ran_is("b7b8b9"));
+
+    /* Switched off, the worker first finishes what it accepted; what it
+     * finished can still be collected, and nothing more is accepted. */
+    ran_clear();
+    for (i = 0; i < 5; ++i) assert(XGL_SMPBackgroundSubmit(background_job, &numbers[i]));
+    set_mode(0);
+    assert(!XGL_SMPActive() && ran_is("b0b1b2b3b4"));
+    assert(!XGL_SMPBackgroundSubmit(background_job, &numbers[5]));
+    for (i = 0; i < 5; ++i) assert(XGL_SMPBackgroundFinished() == &numbers[i]);
+    assert(!XGL_SMPBackgroundFinished());
+    /* And Stop is harmless with no worker at all. */
+    XGL_SMPBackgroundStop();
+    set_mode(1);
+    assert(XGL_SMPActive());
+}
+
+/* Work shared out between the two threads. */
+#define SHARED 600
+static struct {
+    int seen[SHARED], second[SHARED];
+    int calls, second_calls, main_waited;
+} shared;
+
+static void share_item(void *context, int index, int second)
+{
+    assert(context == &shared && index >= 0 && index < SHARED);
+    assert(XGL_SMPOnWorker() == (second != 0));
+    assert(pthread_equal(pthread_self(), owner) == !second);
+    ++shared.seen[index];
+    shared.second[index] = second;
+    pthread_mutex_lock(&gate_mutex);
+    ++shared.calls;
+    if (second) {
+        ++shared.second_calls;
+        pthread_cond_broadcast(&gate_changed);
+    } else if (shared.main_waited < 0) {
+        /* The main thread's first call waits for the worker's first, so
+         * that both are seen to take part. */
+        shared.main_waited = 1;
+        while (!shared.second_calls) pthread_cond_wait(&gate_changed, &gate_mutex);
+    }
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+/* Two calls: the worker's sleeps, and the caller's waits until the worker
+ * has taken the other, so that the caller is left waiting for it. */
+static void share_slowly(void *context, int index, int second)
+{
+    assert(context == &shared && index >= 0 && index < 2);
+    ++shared.seen[index];
+    pthread_mutex_lock(&gate_mutex);
+    ++shared.calls;
+    if (second) {
+        ++shared.second_calls;
+        pthread_cond_broadcast(&gate_changed);
+    } else while (!shared.second_calls) pthread_cond_wait(&gate_changed, &gate_mutex);
+    pthread_mutex_unlock(&gate_mutex);
+    if (second) usleep(100000);
+}
+
+static void test_share(void)
+{
+    static int marker;
+    void (*taken_function)(void *);
+    void *taken_argument;
+    pthread_t opener;
+    int i, seconds;
+    /* Every index once; both threads take part; each call is told which
+     * thread it is on. */
+    memset(&shared, 0, sizeof(shared));
+    shared.main_waited = -1;
+    XGL_SMPShare(share_item, &shared, SHARED);
+    seconds = 0;
+    for (i = 0; i < SHARED; ++i) {
+        assert(shared.seen[i] == 1);
+        seconds += shared.second[i];
+    }
+    assert(shared.calls == SHARED && seconds == shared.second_calls);
+    assert(seconds > 0 && seconds < SHARED);
+    /* The worker is done with it when it returns. */
+    assert(!XGL_SMPTake(&taken_function, &taken_argument));
+    pthread_mutex_lock(&xgl_smp_mutex);
+    assert(!xgl_smp_count && !xgl_smp_running);
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    /* While the caller waits for the worker's last call to end it services
+     * sound: here the worker's one call takes a tenth of a second. */
+    memset(&shared, 0, sizeof(shared));
+    audio_updates = 0;
+    XGL_SMPShare(share_slowly, &shared, 2);
+    assert(shared.calls == 2 && shared.seen[0] == 1 && shared.seen[1] == 1);
+    assert(shared.second_calls == 1 && audio_updates >= 2 && audio_updates < 50);
+    /* One call is the caller's own, and none is none. */
+    memset(&shared, 0, sizeof(shared));
+    XGL_SMPShare(share_item, &shared, 1);
+    assert(shared.calls == 1 && shared.seen[0] == 1 && !shared.second[0]);
+    XGL_SMPShare(share_item, &shared, 0);
+    XGL_SMPShare(NULL, &shared, 5);
+    assert(shared.calls == 1);
+    /* With the worker held up in a background job the caller does what the
+     * worker does not get to, and returns once the worker has let go. */
+    memset(&shared, 0, sizeof(shared));
+    close_gate();
+    assert(XGL_SMPBackgroundSubmit(hold_job, &marker));
+    wait_entered();
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    XGL_SMPShare(share_item, &shared, SHARED);
+    for (i = 0; i < SHARED; ++i) assert(shared.seen[i] == 1);
+    pthread_join(opener, NULL);
+    assert(collect_eventually() == &marker);
+    /* Without a worker the caller makes every call. */
+    set_mode(0);
+    memset(&shared, 0, sizeof(shared));
+    XGL_SMPShare(share_item, &shared, SHARED);
+    for (i = 0; i < SHARED; ++i) assert(shared.seen[i] == 1 && !shared.second[i]);
+    assert(shared.calls == SHARED && !shared.second_calls);
+    set_mode(1);
+}
+
+/* A job that wants the lock once the gate is open, and says when it has
+ * had it. */
+static int lock_passed;
+static void lock_job(void *value)
+{
+    hold_worker(NULL);
+    XGL_SMPLock();
+    pthread_mutex_lock(&gate_mutex);
+    lock_passed = 1;
+    pthread_mutex_unlock(&gate_mutex);
+    XGL_SMPUnlock();
+    (void)value;
+}
+
+/* A job that takes the lock and waits at the gate with it. */
+static void lock_hold_job(void *value)
+{
+    XGL_SMPLock();
+    hold_job(value);
+    XGL_SMPUnlock();
+}
+
+static void test_lock(void)
+{
+    static int marker;
+    pthread_t opener;
+    int passed, left;
+    assert(XGL_SMPActive());
+    /* The main thread has it: a background job that wants it waits, and
+     * has it once the main thread lets it go. */
+    close_gate();
+    lock_passed = 0;
+    assert(XGL_SMPBackgroundSubmit(lock_job, &marker));
+    wait_entered();
+    XGL_SMPLock();
+    open_gate();
+    usleep(20000);
+    pthread_mutex_lock(&gate_mutex);
+    passed = lock_passed;
+    pthread_mutex_unlock(&gate_mutex);
+    assert(!passed);
+    XGL_SMPUnlock();
+    assert(collect_eventually() == &marker);
+    pthread_mutex_lock(&gate_mutex);
+    passed = lock_passed;
+    pthread_mutex_unlock(&gate_mutex);
+    assert(passed);
+    /* A background job has it: the main thread waits until the job has
+     * let it go. */
+    close_gate();
+    assert(XGL_SMPBackgroundSubmit(lock_hold_job, &marker));
+    wait_entered();
+    assert(pthread_mutex_trylock(&xgl_smp_users) == EBUSY);
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    XGL_SMPLock();
+    pthread_mutex_lock(&gate_mutex);
+    left = hold_left;
+    pthread_mutex_unlock(&gate_mutex);
+    assert(left);
+    XGL_SMPUnlock();
+    pthread_join(opener, NULL);
+    assert(collect_eventually() == &marker);
+    /* It is its users' own, and not the queue's. */
+    XGL_SMPLock();
+    assert(!pthread_mutex_trylock(&xgl_smp_mutex));
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    XGL_SMPUnlock();
+    /* And it serves with no worker at all. */
+    set_mode(0);
+    assert(!XGL_SMPActive());
+    XGL_SMPLock();
+    assert(pthread_mutex_trylock(&xgl_smp_users) == EBUSY);
+    XGL_SMPUnlock();
+    assert(!pthread_mutex_trylock(&xgl_smp_users));
+    pthread_mutex_unlock(&xgl_smp_users);
+    set_mode(1);
+}
+
 int main(void)
 {
     int before;
@@ -195,11 +605,21 @@ int main(void)
     XGL_SMPUpdate();
     assert(mode_variable && !XGL_SMPActive() && !threads_created);
     check_status("auto", "1 online CPU", "single-threaded");
+    assert(!XGL_SMPParallel());
     XGL_SMPWait();
     set_mode(1);
     assert(XGL_SMPActive() && threads_created == 1);
     check_status("forced on", "1 online CPU", "one preparation worker active");
+    assert(!XGL_SMPOnWorker());
+    /* Forced on with one processor it takes its turn with the main thread:
+     * it does not run beside it. */
+    assert(!XGL_SMPParallel());
     test_queue();
+    set_mode(1);
+    test_background();
+    test_share();
+    test_lock();
+    set_mode(0);
     set_mode(-1);
     assert(!XGL_SMPActive());
     /* "auto" is -1 spelled so that a command line can carry it. */
@@ -225,6 +645,12 @@ int main(void)
     XGL_SMPInit();
     XGL_SMPUpdate();
     check_status("auto", "online CPU count unavailable", "single-threaded");
+    assert(!XGL_SMPActive() && !XGL_SMPParallel());
+    /* Nor is it known to where the count of processors is not. */
+    set_mode(1);
+    check_status("forced on", "online CPU count unavailable", "one preparation worker active");
+    assert(XGL_SMPActive() && !XGL_SMPParallel());
+    set_mode(-1);
     assert(!XGL_SMPActive());
     XGL_SMPShutdown();
 
@@ -236,14 +662,24 @@ int main(void)
     XGL_SMPUpdate();
     check_status("auto", "2 online CPU", "single-threaded");
     assert(strstr(console_error, strerror(EAGAIN)));
-    assert(!XGL_SMPActive());
+    assert(!XGL_SMPActive() && !XGL_SMPParallel());
     XGL_SMPWait();
     assert(!XGL_SMPSubmit(check_sequence, NULL));
     creation_error = 0;
     set_mode(0);
+    assert(!XGL_SMPParallel());
     set_mode(-1);
     assert(XGL_SMPActive());
     check_status("auto", "2 online CPU", "one preparation worker active");
+    /* With a second processor online the worker runs beside the main
+     * thread, whether asked for or taken up by itself. */
+    assert(XGL_SMPParallel());
+    set_mode(1);
+    assert(XGL_SMPActive() && XGL_SMPParallel());
+    set_mode(0);
+    assert(!XGL_SMPActive() && !XGL_SMPParallel());
+    set_mode(-1);
+    assert(XGL_SMPActive() && XGL_SMPParallel());
     before = threads_created;
     XGL_SMPUpdate();
     assert(XGL_SMPActive() && threads_created == before);
@@ -256,7 +692,44 @@ int main(void)
     XGL_SMPUpdate();
     assert(XGL_SMPActive());
     XGL_SMPShutdown();
+
+    /* Prepare takes the mode up without a word, for the map that loads
+     * before the screen first reports; the report still comes once. */
+    console_message[0] = console_error[0] = 0;
+    before = threads_created;
+    XGL_SMPPrepare();
+    assert(!XGL_SMPActive() && threads_created == before);
+    XGL_SMPInit();
+    XGL_SMPPrepare();
+    assert(XGL_SMPActive() && threads_created == before + 1 && !console_message[0]);
+    XGL_SMPPrepare();
+    assert(threads_created == before + 1 && !console_message[0]);
+    XGL_SMPUpdate();
+    check_status("auto", "2 online CPU", "one preparation worker active");
+    console_message[0] = 0;
+    XGL_SMPUpdate();
+    XGL_SMPPrepare();
+    assert(!console_message[0] && threads_created == before + 1);
+    /* A change of mode is taken up by either and reported by Update. */
+    mode_variable->value = 0;
+    XGL_SMPPrepare();
+    assert(!XGL_SMPActive() && !console_message[0]);
+    XGL_SMPUpdate();
+    check_status("forced off", "2 online CPU", "single-threaded");
+    mode_variable->value = -1;
+    XGL_SMPShutdown();
+    /* A worker that will not start is said so when the mode is reported. */
+    creation_error = EAGAIN;
+    console_message[0] = console_error[0] = 0;
+    XGL_SMPInit();
+    XGL_SMPPrepare();
+    assert(!XGL_SMPActive() && !console_message[0] && !console_error[0]);
+    XGL_SMPUpdate();
+    check_status("auto", "2 online CPU", "single-threaded");
+    assert(strstr(console_error, strerror(EAGAIN)));
+    creation_error = 0;
+    XGL_SMPShutdown();
     alarm(0);
-    puts("SMP worker tests passed (CPU detection, overrides, startup failure, FIFO, saturation, reclaiming, draining and restart)");
+    puts("SMP worker tests passed (CPU detection, overrides, startup failure, FIFO, saturation, reclaiming, draining, restart, background jobs, shared work and the users' lock)");
     return 0;
 }

@@ -2,6 +2,7 @@
  * a texture's shapes. Nothing here draws or measures time. */
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,41 @@ const byte *XGL_TextureTexels(int id, int *width, int *height)
     *width = images[id - 1].width; *height = images[id - 1].height;
     return images[id - 1].texels;
 }
-void XGL_AudioUpdate(void) { ++audio_calls; }
+/* Sound is the main thread's; the examination calls this from whichever
+ * thread it runs on, and the real one does nothing on the other. */
+static pthread_t main_thread;
+void XGL_AudioUpdate(void) { if (pthread_equal(pthread_self(), main_thread)) ++audio_calls; }
+
+/* The worker's wall meshes are cut along the divisions: whatever is to free
+ * one has them stopped first. */
+static int builds_stopped;
+static const xgl_shape_tree_t *stop_watched;
+static int stop_watched_count;
+void XGL_WorldBuildsStop(void)
+{
+    ++builds_stopped;
+    /* The division the test is watching is whole when they are stopped. */
+    if (stop_watched) {
+        assert(stop_watched->count == stop_watched_count && stop_watched->nodes && stop_watched->colors);
+        assert(stop_watched->width == 64 && stop_watched->height == 64);
+    }
+}
+
+/* Shared work, on one thread here: which calls are made as the worker's,
+ * with its copy of the examination, is for the test to say. 0: none; 1:
+ * every other one; 2: all; 3: every other one, last index first. */
+static int share_mode, share_calls, share_seconds;
+void XGL_SMPShare(void (*function)(void *context, int index, int second), void *context, int count)
+{
+    int i, index, second;
+    for (i = 0; i < count; ++i) {
+        index = share_mode == 3 ? count - 1 - i : i;
+        second = share_mode == 2 || (share_mode && (index & 1));
+        ++share_calls;
+        share_seconds += second;
+        function(context, index, second);
+    }
+}
 
 /* The pictures. Every palette entry is the gray of its own index, so a
  * texel's value is its color. */
@@ -142,9 +177,10 @@ static void check_tree(const xgl_shape_tree_t *tree)
 
 static void test_what_has_shapes(void)
 {
-    xgl_shape_tree_t *tree;
-    int examined, shaped, calls;
+    xgl_shape_tree_t *tree, *kept;
+    int examined, shaped, calls, stops, first_stops;
     XGL_ShapesClear();
+    first_stops = builds_stopped;
     /* Nothing to follow: one color, grain, and a smooth swell, which a
      * smooth mesh shows better than any pieces would. */
     assert(!XGL_TextureShapes(make(0, 64, 64, flat)));
@@ -179,12 +215,43 @@ static void test_what_has_shapes(void)
     assert(near_value(tree->colors[3 * node_at(tree, 60, 53)], 250));
     /* Asked again, it is not examined again. */
     calls = texel_calls;
+    stops = builds_stopped;
     assert(XGL_TextureShapes(&textures[4]) == tree && texel_calls == calls);
-    /* Loaded again with other texels, it is. */
+    /* Nothing so far has had the worker's wall meshes stopped: no division
+     * has gone. */
+    assert(builds_stopped == stops && stops == first_stops);
+    /* Loaded again with other texels, it is. The worker may be cutting a
+     * wall along the division it had: its meshes are stopped, and then the
+     * division goes. */
     make(4, 64, 64, flat);
+    stop_watched = tree; stop_watched_count = tree->count;
     assert(!XGL_TextureShapes(&textures[4]) && texel_calls == calls + 1);
+    stop_watched = NULL;
+    assert(builds_stopped == stops + 1);
     XGL_ShapesCount(&examined, &shaped);
     assert(examined == 5 && shaped == 1);
+    /* Loaded again once more, it had no division to go. */
+    make(4, 64, 64, flat);
+    assert(!XGL_TextureShapes(&textures[4]) && builds_stopped == stops + 1);
+    /* One that is gone when a map has loaded is forgotten the same way, and
+     * one that stays keeps its division. */
+    tree = XGL_TextureShapes(make(4, 64, 64, panel));
+    kept = XGL_TextureShapes(make(7, 64, 64, panel));
+    assert(tree && kept && builds_stopped == stops + 1);
+    XGL_ShapesSweep();
+    assert(builds_stopped == stops + 1);
+    images[4].revision = 0;
+    stop_watched = tree; stop_watched_count = tree->count;
+    XGL_ShapesSweep();
+    stop_watched = NULL;
+    assert(builds_stopped == stops + 2);
+    calls = texel_calls;
+    assert(XGL_TextureShapes(&textures[7]) == kept && texel_calls == calls);
+    assert(!XGL_TextureShapes(&textures[4]));
+    make(7, 64, 64, flat);
+    assert(!XGL_TextureShapes(&textures[7]) && builds_stopped == stops + 3);
+    XGL_ShapesCount(&examined, &shaped);
+    stops = builds_stopped;
     /* How faint a thing is still cut out: a panel six levels darker than
      * its ground is, where its first cut gains a quarter of what was once
      * asked; one of three levels is not. */
@@ -208,7 +275,12 @@ static void test_what_has_shapes(void)
     assert(tree);
     assert(node_at(tree, 50, 20) == node_at(tree, 50, 40) || node_at(tree, 50, 20) == node_at(tree, 62, 20) ||
            node_at(tree, 50, 20) == node_at(tree, 42, 20));
+    /* All of them going, with whatever is known of them. */
+    stop_watched = tree; stop_watched_count = tree->count;
+    stops = builds_stopped;
     XGL_ShapesClear();
+    stop_watched = NULL;
+    assert(builds_stopped == stops + 1);
     XGL_ShapesCount(&examined, &shaped);
     assert(examined == 0 && shaped == 0);
 }
@@ -1623,9 +1695,213 @@ static void test_cut_faces(void)
     XGL_ShapesClear();
 }
 
+/* Everything a division says. */
+static void same_tree(const xgl_shape_tree_t *a, const xgl_shape_tree_t *b)
+{
+    int i;
+    assert(a && b && a != b);
+    assert(a->width == b->width && a->height == b->height && a->area == b->area && a->count == b->count);
+    assert(a->origin[0] == b->origin[0] && a->origin[1] == b->origin[1]);
+    assert(!memcmp(a->cuts, b->cuts, sizeof(a->cuts)));
+    assert(!memcmp(a->colors, b->colors, (size_t)a->count * 3));
+    assert(a->shades && b->shades);
+    assert(!memcmp(a->shades, b->shades, (size_t)a->count * sizeof(*a->shades)));
+    for (i = 0; i < a->count; ++i) {
+        assert(a->nodes[i].a == b->nodes[i].a && a->nodes[i].b == b->nodes[i].b && a->nodes[i].d == b->nodes[i].d);
+        assert(a->nodes[i].gain == b->nodes[i].gain && a->nodes[i].width == b->nodes[i].width);
+        assert(a->nodes[i].child[0] == b->nodes[i].child[0] && a->nodes[i].child[1] == b->nodes[i].child[1]);
+        assert(a->nodes[i].flags == b->nodes[i].flags);
+    }
+}
+
+static xgl_shape_tree_t *copy_tree(const xgl_shape_tree_t *tree)
+{
+    xgl_shape_tree_t *copy;
+    if (!tree) return NULL;
+    copy = (xgl_shape_tree_t *)malloc(sizeof(*copy));
+    assert(copy);
+    *copy = *tree;
+    copy->nodes = (xgl_shape_node_t *)malloc((size_t)tree->count * sizeof(*copy->nodes));
+    copy->colors = (byte *)malloc((size_t)tree->count * 3);
+    copy->shades = (xgl_shape_shade_t *)malloc((size_t)tree->count * sizeof(*copy->shades));
+    assert(copy->nodes && copy->colors && copy->shades && tree->shades);
+    memcpy(copy->nodes, tree->nodes, (size_t)tree->count * sizeof(*copy->nodes));
+    memcpy(copy->colors, tree->colors, (size_t)tree->count * 3);
+    memcpy(copy->shades, tree->shades, (size_t)tree->count * sizeof(*copy->shades));
+    return copy;
+}
+
+static void free_tree(xgl_shape_tree_t *tree)
+{
+    if (!tree) return;
+    free(tree->nodes); free(tree->colors); free(tree->shades); free(tree);
+}
+
+/* The examination is compiled twice, so that two threads can each examine
+ * a texture at once. The pictures both copies are tried on. */
+static const struct { int (*picture)(int, int); int width, height; } both_pictures[] = {
+    {flat, 64, 64}, {noise, 64, 64}, {ramp, 64, 64}, {panel, 64, 64}, {panel_lit, 64, 64},
+    {panel_faint, 64, 64}, {panel_block, 64, 64}, {stripe, 64, 64}, {slope, 64, 64},
+    {panel_ramp, 64, 64}, {slabs, 64, 64}, {slabs_blotched, 64, 64}, {stripes_checked, 64, 64},
+    {plates_checked, 64, 64}, {sign, 32, 32}, {sign_doubled, 64, 64}, {swell, 32, 32},
+    {lamps, 32, 32}, {strip_light, 16, 16}, {bars, 64, 64}, {dots, 64, 64}, {halves, 64, 64},
+    {lamp, 64, 64}, {lamp_square, 64, 64}, {vein, 64, 64}, {panel, 128, 32}, {lamp, 48, 96}
+};
+#define BOTH_PICTURES ((int)(sizeof(both_pictures) / sizeof(both_pictures[0])))
+static byte both_texels[BOTH_PICTURES][128 * 128];
+static xgl_shape_tree_t *both_wanted[BOTH_PICTURES], *both_made[2][BOTH_PICTURES];
+
+/* One thread's share: every picture, with one copy of the examination. */
+static void *examine_all(void *argument)
+{
+    int second = argument != NULL, i, index;
+    for (i = 0; i < BOTH_PICTURES; ++i) {
+        /* The two go through them in opposite orders. */
+        index = second ? BOTH_PICTURES - 1 - i : i;
+        both_made[second][index] = second ?
+            XGL_ShapeMakeTreeSecond(both_texels[index], both_pictures[index].width, both_pictures[index].height) :
+            XGL_ShapeMakeTree(both_texels[index], both_pictures[index].width, both_pictures[index].height);
+    }
+    return NULL;
+}
+
+static void test_two_examinations(void)
+{
+    static const float judged[3] = {0, .6f, .85f};
+    xgl_shape_tree_t *first, *second;
+    pthread_t thread;
+    int i, x, y, round, with_shapes, most, worker = 1;
+    for (i = 0; i < BOTH_PICTURES; ++i)
+        for (y = 0; y < both_pictures[i].height; ++y)
+            for (x = 0; x < both_pictures[i].width; ++x)
+                both_texels[i][y * both_pictures[i].width + x] = (byte)both_pictures[i].picture(x, y);
+    for (round = 0; round < 3; ++round) {
+        /* Both read the one setting for grain. */
+        XGL_ShapesJudge(judged[round]);
+        with_shapes = most = 0;
+        for (i = 0; i < BOTH_PICTURES; ++i) {
+            /* The same division from either, one after the other. */
+            first = XGL_ShapeMakeTree(both_texels[i], both_pictures[i].width, both_pictures[i].height);
+            second = XGL_ShapeMakeTreeSecond(both_texels[i], both_pictures[i].width, both_pictures[i].height);
+            assert(!first == !second);
+            if (first) {
+                same_tree(first, second);
+                check_tree(first);
+                ++with_shapes;
+                if (first->count > most) most = first->count;
+            }
+            free_tree(second);
+            both_wanted[i] = first;
+        }
+        /* Pictures with shapes and without, with grain and without, small
+         * ones, and one with as many pieces as a repeat may have. */
+        assert(with_shapes >= 14 + 2 * round && with_shapes < BOTH_PICTURES && most == 2 * XGL_SHAPE_PIECES - 1);
+        /* And the same again from each while the other is at work on
+         * another picture: neither has anything of the other's. */
+        assert(!pthread_create(&thread, NULL, examine_all, &worker));
+        examine_all(NULL);
+        assert(!pthread_join(thread, NULL));
+        for (i = 0; i < BOTH_PICTURES; ++i) {
+            assert(!both_wanted[i] == !both_made[0][i] && !both_wanted[i] == !both_made[1][i]);
+            if (both_wanted[i]) {
+                same_tree(both_wanted[i], both_made[0][i]);
+                same_tree(both_wanted[i], both_made[1][i]);
+            }
+            free_tree(both_made[0][i]); free_tree(both_made[1][i]); free_tree(both_wanted[i]);
+            both_made[0][i] = both_made[1][i] = both_wanted[i] = NULL;
+        }
+    }
+    XGL_ShapesJudge(0);
+}
+
+/* A map's textures are examined together as it loads, and shared out with
+ * the worker where there is one. However they are shared, what comes of it
+ * is what examining them one after another gives. */
+static void test_examined_together(void)
+{
+    static int (*const pictures[IMAGES])(int, int) =
+        {flat, panel, panel_lit, lamp, vein, noise, sign, stripes_checked};
+    xgl_shape_tree_t *wanted[IMAGES], *tree;
+    texture_t *list[IMAGES];
+    int i, mode, examined, shaped, wanted_examined, wanted_shaped, calls;
+    XGL_ShapesClear();
+    XGL_ShapesJudge(.6f);
+    for (i = 0; i < IMAGES; ++i) list[i] = make(i, i == 6 ? 32 : 64, i == 6 ? 32 : 64, pictures[i]);
+    /* The first three are the frames of one animation. */
+    list[0]->anim_total = list[1]->anim_total = list[2]->anim_total = 3;
+    list[0]->anim_next = list[1]; list[1]->anim_next = list[2]; list[2]->anim_next = list[0];
+    /* One after another, as they are asked for. */
+    for (i = 0; i < IMAGES; ++i) wanted[i] = copy_tree(XGL_TextureShapes(list[i]));
+    XGL_ShapesCount(&wanted_examined, &wanted_shaped);
+    assert(wanted_examined == IMAGES && wanted_shaped == 6);
+    assert(wanted[0] && wanted[3] && wanted[4] && !wanted[5] && wanted[6] && wanted[7]);
+    for (mode = 0; mode < 4; ++mode) {
+        XGL_ShapesClear();
+        share_mode = mode; share_calls = share_seconds = 0;
+        calls = texel_calls;
+        /* Put down in any order, some twice, and what is no texture; the
+         * frames of the animation come with the one of them that is. */
+        XGL_ShapesSchedule(NULL);
+        for (i = IMAGES - 1; i >= 3; --i) XGL_ShapesSchedule(list[i]);
+        XGL_ShapesSchedule(list[4]);
+        XGL_ShapesSchedule(list[1]);
+        XGL_ShapesSchedule(list[1]);
+        /* Nothing is examined until all are. */
+        XGL_ShapesCount(&examined, &shaped);
+        assert(examined == IMAGES && !shaped && !share_calls && texel_calls == calls + IMAGES);
+        XGL_ShapesExamineScheduled();
+        assert(share_calls == IMAGES);
+        assert(share_seconds == (mode == 2 ? IMAGES : mode ? IMAGES / 2 : 0));
+        XGL_ShapesCount(&examined, &shaped);
+        assert(examined == wanted_examined && shaped == wanted_shaped);
+        /* Asked for now, each is there, the same, and nothing is examined. */
+        calls = texel_calls;
+        for (i = 0; i < IMAGES; ++i) {
+            tree = XGL_TextureShapes(list[i]);
+            assert(!tree == !wanted[i]);
+            if (tree) same_tree(tree, wanted[i]);
+        }
+        assert(XGL_TextureShapes(list[1]) == XGL_TextureShapes(list[0]) &&
+               XGL_TextureShapes(list[2]) == XGL_TextureShapes(list[0]));
+        assert(texel_calls == calls && share_calls == IMAGES);
+        /* Put down again, they are known; and there is nothing to share. */
+        for (i = 0; i < IMAGES; ++i) XGL_ShapesSchedule(list[i]);
+        XGL_ShapesExamineScheduled();
+        XGL_ShapesExamineScheduled();
+        assert(texel_calls == calls && share_calls == IMAGES);
+        /* One loaded again is examined again, and that one only. */
+        make(3, 64, 64, lamp_square);
+        XGL_ShapesSchedule(list[3]);
+        XGL_ShapesSchedule(list[4]);
+        XGL_ShapesExamineScheduled();
+        assert(share_calls == IMAGES + 1 && texel_calls == calls + 1);
+        tree = XGL_TextureShapes(list[3]);
+        assert(tree && tree->count == 7 && XGL_TextureShapes(list[4]));
+        make(3, 64, 64, lamp);
+    }
+    /* What was put down is forgotten with everything else. */
+    XGL_ShapesClear();
+    share_calls = 0;
+    XGL_ShapesSchedule(list[3]);
+    XGL_ShapesSchedule(list[4]);
+    XGL_ShapesClear();
+    XGL_ShapesExamineScheduled();
+    assert(!share_calls);
+    XGL_ShapesCount(&examined, &shaped);
+    assert(!examined && !shaped);
+    tree = XGL_TextureShapes(list[4]);
+    assert(tree);
+    same_tree(tree, wanted[4]);
+    share_mode = 0;
+    for (i = 0; i < IMAGES; ++i) free_tree(wanted[i]);
+    XGL_ShapesJudge(0);
+    XGL_ShapesClear();
+}
+
 int main(void)
 {
     int i;
+    main_thread = pthread_self();
     for (i = 0; i < 256; ++i)
         xgl_palette[i * 3] = xgl_palette[i * 3 + 1] = xgl_palette[i * 3 + 2] = (byte)i;
     test_what_has_shapes();
@@ -1638,6 +1914,8 @@ int main(void)
     test_matched_parts();
     test_corner_cuts();
     test_cut_faces();
+    test_two_examinations();
+    test_examined_together();
     puts("XGL texture shape contracts passed");
     return 0;
 }

@@ -4,7 +4,8 @@
 
 /* Call during R_Init, before the shared S_Init registers sound variables. */
 void XGL_AudioInit(void);
-/* Safe before sound startup, with -nosound, and inside renderer batches. */
+/* Safe before sound startup, with -nosound, and inside renderer batches.
+ * Does nothing on the worker thread: sound belongs to the main one. */
 void XGL_AudioUpdate(void);
 /* Nestable deferral, not a thread mutex. Sound mixing can allocate/move
  * Quake cache blocks. Lock before acquiring a raw movable-cache pointer,

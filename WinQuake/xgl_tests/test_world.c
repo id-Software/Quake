@@ -3,23 +3,42 @@
 #include <float.h>
 #include <stdarg.h>
 #include <stdlib.h>
-static int fail_alloc_after = -1;
+/* The renderer's memory: how many blocks it holds, and a failure to order. */
+static int fail_alloc_after = -1, live_blocks;
 static void *test_malloc(size_t bytes)
 {
+    void *block;
     if (fail_alloc_after == 0) return NULL;
     if (fail_alloc_after > 0) --fail_alloc_after;
-    return malloc(bytes);
+    block = malloc(bytes);
+    if (block) ++live_blocks;
+    return block;
+}
+static void *test_calloc(size_t count, size_t bytes)
+{
+    void *block = calloc(count, bytes);
+    if (block) ++live_blocks;
+    return block;
+}
+static void test_free(void *block)
+{
+    if (block) --live_blocks;
+    free(block);
 }
 /* Count frustum tests without changing their result. The macro also
  * renames mathlib.h's prototype, which then declares the wrapper. */
 static int box_tests, angle_calls;
 #define malloc test_malloc
+#define calloc test_calloc
+#define free test_free
 #define BoxOnPlaneSide test_box_side
 #define AngleVectors test_angle_vectors
 #include "../xgl_world.c"
 #undef AngleVectors
 #undef BoxOnPlaneSide
 #undef malloc
+#undef calloc
+#undef free
 int BoxOnPlaneSide(vec3_t emins, vec3_t emaxs, struct mplane_s *plane);
 int test_box_side(vec3_t emins, vec3_t emaxs, struct mplane_s *plane)
 {
@@ -128,9 +147,115 @@ const byte *XGL_TextureTexels(int id, int *width, int *height)
     return shape_texels[id - 1];
 }
 int XGL_SMPActive(void) { return smp_active; }
+/* The worker has a processor to itself unless the test gives the machine
+ * only the one. */
+static int smp_single;
+int XGL_SMPParallel(void) { return smp_active && !smp_single; }
+
+/* The lock on the builder's scratch. Whoever takes it may find anything in
+ * the scratch, and whoever gives it up must expect it written over at once
+ * by the other thread: which is played here by the lock itself. */
+static int scratch_held, scratch_locks;
+void XGL_SMPLock(void)
+{
+    assert(!scratch_held);
+    scratch_held = 1;
+    ++scratch_locks;
+    memset(&xgl_build, 0xa5, sizeof(xgl_build));
+}
+void XGL_SMPUnlock(void)
+{
+    assert(scratch_held);
+    scratch_held = 0;
+    memset(&xgl_build, 0xa5, sizeof(xgl_build));
+}
+
+/* The worker's background jobs, here: what is submitted waits until the
+ * test has the worker run it, on this same thread, and what has run waits
+ * to be collected, as with the real worker. */
+#define BACKGROUND_JOBS 40
+static struct {
+    void (*function)(void *);
+    void *argument;
+} background_waiting[BACKGROUND_JOBS];
+static void *background_finished[BACKGROUND_JOBS];
+static int background_waiting_count, background_finished_count, background_refuse, background_stops;
+static int texture_prepares, texture_prepared;
+/* So many of the jobs the worker runs while a frame's walls are drawn:
+ * after they were ranked and asked for, and before the last are drawn.
+ * midframe_nothing: and it finds nothing to build in the first of them. */
+static int midframe_jobs, midframe_nothing;
+
+int XGL_SMPBackgroundSubmit(void (*function)(void *), void *argument)
+{
+    assert(function && argument);
+    if (!smp_active || background_refuse ||
+        background_waiting_count + background_finished_count == BACKGROUND_JOBS) return 0;
+    background_waiting[background_waiting_count].function = function;
+    background_waiting[background_waiting_count++].argument = argument;
+    return 1;
+}
+
+/* The worker runs so many of the jobs it has, oldest first. Returns how
+ * many it ran. */
+static int run_background(int most)
+{
+    int ran, i, locks;
+    for (ran = 0; ran < most && background_waiting_count; ++ran) {
+        /* A job has the scratch once, for its building, and has let go of
+         * it when it is done. */
+        locks = scratch_locks;
+        assert(!scratch_held);
+        background_waiting[0].function(background_waiting[0].argument);
+        assert(!scratch_held && scratch_locks == locks + 1);
+        background_finished[background_finished_count++] = background_waiting[0].argument;
+        --background_waiting_count;
+        for (i = 0; i < background_waiting_count; ++i) background_waiting[i] = background_waiting[i + 1];
+    }
+    return ran;
+}
+
+void *XGL_SMPBackgroundFinished(void)
+{
+    void *argument;
+    int i;
+    if (!background_finished_count) return NULL;
+    argument = background_finished[0];
+    --background_finished_count;
+    for (i = 0; i < background_finished_count; ++i) background_finished[i] = background_finished[i + 1];
+    return argument;
+}
+
+void XGL_SMPBackgroundStop(void)
+{
+    /* It waits for the job in progress, which may be waiting for the
+     * scratch: never to be called by whoever holds that. */
+    assert(!scratch_held);
+    ++background_stops;
+    background_waiting_count = background_finished_count = 0;
+}
+
+void XGL_TexturePrepare(int id)
+{
+    assert(id == 1 || id == 2);
+    ++texture_prepares;
+    texture_prepared = id;
+}
+/* Shared work is all done here, in turn, as the main thread's or, in the
+ * test of that, as the worker's. */
+static int share_seconds, share_calls;
+void XGL_SMPShare(void (*function)(void *context, int index, int second), void *context, int count)
+{
+    int i;
+    for (i = 0; i < count; ++i) {
+        ++share_calls;
+        function(context, i, share_seconds);
+    }
+}
+static int efrag_before;
 void XGL_AliasPrepareFrame(void)
 {
-    assert(efrag_calls == 1); /* All visible entities are known. */
+    assert(efrag_calls == efrag_before + 1); /* All visible entities are known. */
     assert(!captured_calls);  /* World surface drawing can overlap the worker. */
     ++alias_prepasses;
 }
@@ -144,7 +269,16 @@ int XGL_PointLights(const xgl_point_light_t **lights)
     if (lights) *lights = test_lights;
     return test_light_count;
 }
-void XGL_UsePointLights(int mask) { used_lights = mask; ++use_calls; }
+void XGL_UsePointLights(int mask)
+{
+    used_lights = mask; ++use_calls;
+    /* The walls have been ranked, and none drawn yet. */
+    if (midframe_jobs) {
+        if (midframe_nothing && background_waiting_count)
+            ((xgl_build_job_t *)background_waiting[0].argument)->request.plan_count = 0;
+        run_background(midframe_jobs);
+    }
+}
 float XGL_AmbientLight(void) { return test_ambient; }
 /* The backend's 256-entry gamma output table. World colors index it with an
  * integer level; the volatile store keeps fast math from reassociating. */
@@ -400,6 +534,7 @@ static void set_view(float fx, float fy, float fz, float rx, float ry, float rz,
 static void begin_frame(void)
 {
     XGL_Flush(); /* The preceding frame has completed. */
+    efrag_before = efrag_calls;
     ++r_framecount;
     captured_count = captured_calls = 0;
     memset(profile_counts, 0, sizeof(profile_counts));
@@ -506,6 +641,10 @@ static void setup_world(void)
     xgl_shapeworth.value = 1; xgl_shapedensity.value = 1; xgl_shapereach.value = 1;
     xgl_shapeshade.value = 0; xgl_shapegrain.value = 0;
     shape_texels[0] = shape_texels[1] = NULL; texel_calls = 0; printed[0] = 0;
+    share_seconds = share_calls = 0;
+    assert(!background_waiting_count && !background_finished_count && !scratch_held);
+    smp_active = background_refuse = background_stops = texture_prepares = 0;
+    smp_single = midframe_jobs = midframe_nothing = scratch_locks = 0;
     pattern_material = box_calls = 0;
     /* Most contracts exercise on-demand building without a per-frame limit;
      * map-load building and the limit have tests of their own. */
@@ -2195,8 +2334,9 @@ static void test_shaped_wall(void)
     entity_t entity;
     int i, j, k, triangles, shaded, calls;
     setup_shapes();
-    /* The textures were examined while the map loaded, and it says so. */
-    assert(texel_calls == 1);
+    /* The textures were examined while the map loaded, and it says so. They
+     * are examined as work that a second processor may share. */
+    assert(texel_calls == 1 && share_calls == 1);
     assert(strstr(printed, "XGL: wall textures examined for shapes: 1 in 0.5 s, 1 with shapes\n"));
     r_fullbright.value = 1;
     begin_frame();
@@ -3529,9 +3669,13 @@ static void test_shape_animation(void)
     test_texture.anim_total = shape_frame.anim_total = 2;
     test_texture.anim_min = 0; test_texture.anim_max = 1; test_texture.anim_next = &shape_frame;
     shape_frame.anim_min = 1; shape_frame.anim_max = 2; shape_frame.anim_next = &test_texture;
+    /* The first is known from the map before; only the other is examined,
+     * and here it is the worker, with its own copy of the examination, that
+     * examines it. What it finds serves as what the main thread found. */
+    share_seconds = 1;
     XGL_WorldNewMap();
-    /* The first is known from the map before; only the other is examined. */
-    assert(texel_calls == 2);
+    share_seconds = 0;
+    assert(texel_calls == 2 && share_calls == 2);
     cl.time = 0;
     begin_frame();
     triangles = check_shape_frame(0, 0);
@@ -3894,6 +4038,780 @@ static void test_shape_many_pieces(void)
     XGL_WorldShutdown();
 }
 
+/* Everything a mesh holds, to compare another with. */
+typedef struct {
+    int count, unique;
+    xgl_color_vertex_t *vertices;
+    xgl_cached_vertex_t *data;
+    unsigned short *corner;
+} mesh_copy_t;
+
+static void copy_mesh(mesh_copy_t *copy, const xgl_surface_mesh_t *mesh)
+{
+    assert(mesh->vertices && mesh->count > 0 && mesh->unique > 0);
+    copy->count = mesh->count; copy->unique = mesh->unique;
+    copy->vertices = (xgl_color_vertex_t *)malloc((size_t)mesh->count * sizeof(*copy->vertices));
+    copy->data = (xgl_cached_vertex_t *)malloc((size_t)mesh->unique * sizeof(*copy->data));
+    copy->corner = (unsigned short *)malloc((size_t)mesh->count * sizeof(*copy->corner));
+    assert(copy->vertices && copy->data && copy->corner);
+    memcpy(copy->vertices, mesh->vertices, (size_t)mesh->count * sizeof(*copy->vertices));
+    memcpy(copy->data, mesh->data, (size_t)mesh->unique * sizeof(*copy->data));
+    memcpy(copy->corner, mesh->corner, (size_t)mesh->count * sizeof(*copy->corner));
+}
+
+static void same_mesh(const mesh_copy_t *copy, const xgl_surface_mesh_t *mesh)
+{
+    int i, k;
+    assert(mesh->vertices && mesh->count == copy->count && mesh->unique == copy->unique);
+    assert(!memcmp(mesh->corner, copy->corner, (size_t)mesh->count * sizeof(*copy->corner)));
+    for (i = 0; i < mesh->count; ++i)
+        for (k = 0; k < 3; ++k) {
+            assert(mesh->vertices[i].position[k] == copy->vertices[i].position[k]);
+            assert(mesh->vertices[i].color.rgb[k] == copy->vertices[i].color.rgb[k]);
+        }
+    for (i = 0; i < mesh->unique; ++i) {
+        assert(mesh->data[i].st[0] == copy->data[i].st[0] && mesh->data[i].st[1] == copy->data[i].st[1]);
+        assert(mesh->data[i].spacing == copy->data[i].spacing);
+        assert(!memcmp(mesh->data[i].material, copy->data[i].material, 3));
+        assert(!memcmp(mesh->data[i].samples, copy->data[i].samples, MAXLIGHTMAPS));
+    }
+}
+
+static void free_mesh_copy(mesh_copy_t *copy)
+{
+    free(copy->vertices); free(copy->data); free(copy->corner);
+    memset(copy, 0, sizeof(*copy));
+}
+
+/* So many of the worker's places are taken, by jobs for no face that the
+ * worker never hands back. */
+static void take_places(int count)
+{
+    int i;
+    assert(!xgl_build_job_count && !background_waiting_count);
+    memset(xgl_build_jobs, 0, sizeof(xgl_build_jobs));
+    for (i = 0; i < count; ++i) xgl_build_jobs[i].active = 1;
+    xgl_build_job_count = count;
+}
+
+/* The face a waiting job is for. */
+static xgl_surface_cache_t *waiting_face(int index)
+{
+    assert(index < background_waiting_count);
+    return ((xgl_build_job_t *)background_waiting[index].argument)->cache;
+}
+
+/* With a second processor the detailed meshes are built by the worker.
+ * The main thread asks, draws what it has meanwhile, and takes each mesh
+ * over when it is built. What is built is what the main thread builds. */
+static void test_worker_builds(void)
+{
+    static model_t external, externals[3];
+    static msurface_t external_surface, external_surfaces[3];
+    static entity_t entities[3];
+    mesh_copy_t wanted[2];
+    xgl_surface_cache_t *face;
+    entity_t entity;
+    size_t bytes;
+    int i, calls, stops, unique[2], frame, blocks, locks;
+
+    /* Built by the main thread, to compare with. */
+    setup_pair(32, 64, 0, 128);
+    begin_frame();
+    assert(xgl_surfaces[0].detail.vertices && xgl_surfaces[1].detail.vertices);
+    assert(captured_count == 48 + 192 && !background_waiting_count);
+    copy_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    copy_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    unique[0] = wanted[0].unique; unique[1] = wanted[1].unique;
+
+    /* With a worker, both are asked for in the first frame, the larger
+     * first, whatever the frame's building allowance, and none of that is
+     * spent; the frame draws the plain meshes. The texture's reduced
+     * images are made ready before the worker is given the job. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    xgl_detailbuild.value = 10;
+    begin_frame();
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 2); /* the two plain ones */
+    assert(background_waiting_count == 2 && xgl_build_job_count == 2 && !xgl_detail_built);
+    assert(waiting_face(0) == &xgl_surfaces[1] && waiting_face(1) == &xgl_surfaces[0]);
+    assert(xgl_surfaces[0].building == XGL_BUILDING_PLAIN && xgl_surfaces[1].building == XGL_BUILDING_PLAIN);
+    assert(xgl_surfaces[0].detail_attempted && xgl_surfaces[1].detail_attempted);
+    assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[1].detail.vertices && captured_count == 12);
+    assert(texture_prepares == 2 && texture_prepared == 1);
+    /* Until the worker gets to them the frames draw as before, and ask
+     * for nothing twice. */
+    begin_frame();
+    assert(background_waiting_count == 2 && captured_count == 12);
+    assert(!profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] && texture_prepares == 2);
+    /* The worker builds one, and samples the texture for its vertices: the
+     * main thread takes the mesh over in its next frame and has only to
+     * color it. The other face goes on as it was. */
+    calls = box_calls;
+    assert(run_background(1) == 1);
+    assert(box_calls >= calls + unique[1]);
+    assert(!xgl_surfaces[1].detail.vertices && xgl_surfaces[1].building);
+    calls = box_calls;
+    bytes = xgl_cache_bytes;
+    begin_frame();
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1);
+    assert(profile_counts[XGL_PROFILE_WORLD_BUILD_VERTICES] == (unsigned long)unique[1]);
+    assert(xgl_surfaces[1].detail.vertices && !xgl_surfaces[1].building && xgl_build_job_count == 1);
+    assert(xgl_surfaces[1].detail_frame == r_framecount && xgl_surfaces[1].detail_used == r_framecount);
+    assert(!xgl_surfaces[0].detail.vertices && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+    assert(captured_count == 6 + 192 && box_calls == calls && !xgl_detail_built);
+    /* The wall that still waits is drawn after the other, though the
+     * traversal found it first: its mesh might have come meanwhile. */
+    for (i = 0; i < 6; ++i)
+        assert(captured[192 + i].position[0] >= 32 && captured[192 + i].position[0] <= 96 &&
+               captured[192 + i].position[1] <= 64);
+    for (i = 0; i < 192 && captured[i].position[1] <= 64; ++i) {}
+    assert(i < 192);
+    assert(xgl_surfaces[0].detail_frame == -1);
+    /* It is the cache's from now, with the copy made of it for the light. */
+    assert(xgl_cache_bytes == bytes + xgl_surfaces[1].detail.bytes + xgl_surfaces[1].detail.lit_bytes);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    assert(run_background(5) == 1);
+    begin_frame();
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1 && !xgl_build_job_count);
+    assert(captured_count == 48 + 192);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    /* And that is all: nothing more is asked for or built. */
+    begin_frame();
+    assert(!background_waiting_count && !profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS]);
+    assert(captured_count == 48 + 192 && !background_stops);
+
+    /* A texture that changes with time is sampled as it shows when the
+     * mesh is drawn, by the main thread: the worker leaves that. */
+    setup_pair(32, 64, 0, 128);
+    test_texture.anim_total = 1; test_texture.anim_min = 0; test_texture.anim_max = 1;
+    test_texture.anim_next = &test_texture;
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 2);
+    assert(run_background(2) == 2);
+    calls = box_calls;
+    begin_frame();
+    assert(captured_count == 48 + 192 && box_calls == calls + unique[0] + unique[1]);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+
+    /* A face with nothing to show in more detail is found so by the
+     * worker, once. */
+    setup_pair(0, 16, 64, 16);
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 2 && captured_count == 12);
+    assert(run_background(2) == 2);
+    begin_frame();
+    assert(!profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] && !profile_counts[XGL_PROFILE_WORLD_MESH_FAILURES]);
+    assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[1].detail.vertices);
+    assert(xgl_surfaces[0].detail_attempted && xgl_surfaces[1].detail_attempted);
+    assert(!xgl_surfaces[0].building && !xgl_surfaces[1].building && !xgl_build_job_count);
+    begin_frame();
+    assert(!background_waiting_count && captured_count == 12);
+
+    /* A worker forced on where there is one processor only takes turns
+     * with the main thread: the meshes are then the main thread's to build,
+     * as without it, and the models are prepared with it as before. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = smp_single = 1;
+    calls = alias_prepasses;
+    begin_frame();
+    assert(captured_count == 48 + 192 && !background_waiting_count && !xgl_build_job_count);
+    assert(!scratch_locks && alias_prepasses == calls + 1);
+    assert(!xgl_surfaces[0].building && !xgl_surfaces[1].building);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+
+    /* When the worker can take no more, the face waits: the main thread
+     * does not build it instead, and it is asked for again. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    background_refuse = 1;
+    begin_frame();
+    assert(!background_waiting_count && !xgl_build_job_count && captured_count == 12);
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 2 && !xgl_detail_built);
+    assert(!xgl_surfaces[0].building && !xgl_surfaces[0].detail_attempted);
+    assert(!xgl_surfaces[1].building && !xgl_surfaces[1].detail_attempted);
+    background_refuse = 0;
+    begin_frame();
+    assert(background_waiting_count == 2 && xgl_surfaces[0].building && xgl_surfaces[1].building);
+
+    /* There is one scratch to build in. When the main thread must build a
+     * mesh itself, the plain one of a face first seen, here a box's, it has
+     * the scratch for as long, between two of the worker's meshes, and
+     * whatever was in it before is nothing to that mesh. What the worker
+     * was asked for stays asked. The box's own finer mesh is then the
+     * worker's to build like any other. */
+    external = test_model; external_surface = pair_surfaces[1];
+    external.surfaces = &external_surface;
+    external.numsurfaces = external.nummodelsurfaces = 1;
+    memset(&entity, 0, sizeof(entity));
+    entity.model = &external;
+    captured_count = 0;
+    locks = scratch_locks;
+    XGL_DrawBrushModel(&entity);
+    face = XGL_BrushModelFace(&external, &external_surface);
+    assert(scratch_locks == locks + 1 && !scratch_held && !background_stops);
+    assert(face && face->coarse.vertices && captured_count == 6);
+    assert(face->coarse.count == xgl_surfaces[1].coarse.count && face->coarse.unique == xgl_surfaces[1].coarse.unique);
+    for (i = 0; i < face->coarse.count; ++i)
+        assert(VectorCompare(face->coarse.vertices[i].position, xgl_surfaces[1].coarse.vertices[i].position));
+    assert(xgl_surfaces[0].building && xgl_surfaces[1].building);
+    assert(background_waiting_count == 3 && waiting_face(2) == face && face->building == XGL_BUILDING_PLAIN);
+    assert(xgl_build_job_count == 3);
+    begin_frame();
+    assert(background_waiting_count == 3 && xgl_build_job_count == 3);
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(scratch_locks == locks + 1 && background_waiting_count == 3 && captured_count == 6);
+    assert(run_background(3) == 3);
+    begin_frame();
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    assert(xgl_surfaces[0].detail.vertices && xgl_surfaces[1].detail.vertices && face->detail.vertices);
+    assert(captured_count == 192 && !xgl_build_job_count && !background_stops);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    same_mesh(&wanted[1], &face->detail);
+    /* With nothing asked of the worker the main thread does not trouble
+     * with the lock. */
+    setup_pair(32, 64, 0, 128);
+    begin_frame();
+    assert(captured_count == 48 + 192 && !scratch_locks);
+
+    /* A box whose meshes are given up for another's has what the worker
+     * builds for it thrown away. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    xgl_detailtris.value = 0; /* The walls ask for nothing yet. */
+    begin_frame();
+    xgl_detailtris.value = 4096;
+    captured_count = 0;
+    XGL_DrawBrushModel(&entity);
+    face = XGL_BrushModelFace(&external, &external_surface);
+    assert(background_waiting_count == 1 && waiting_face(0) == face && face->building);
+    XGL_Flush();
+    XGL_FreeBrushCache(&xgl_brush_cache[0]);
+    assert(background_waiting_count == 1 && !waiting_face(0) && xgl_build_job_count == 1);
+    blocks = live_blocks;
+    bytes = xgl_cache_bytes;
+    assert(run_background(1) == 1 && live_blocks == blocks + 1);
+    xgl_detailtris.value = 0;
+    begin_frame();
+    assert(!xgl_build_job_count && xgl_cache_bytes == bytes && live_blocks == blocks);
+    assert(!profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] && !profile_counts[XGL_PROFILE_WORLD_MESH_FAILURES]);
+
+    /* The settings change while the worker has jobs: they are given up
+     * with everything else that was built for the old settings. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 2 && !background_stops);
+    assert(run_background(1) == 1);
+    xgl_detailerror.value = 8;
+    begin_frame();
+    assert(background_stops == 1 && background_waiting_count == 2 && xgl_build_job_count == 2);
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 2);
+    assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[1].detail.vertices);
+    /* What it had built and not handed over is not left lying when the map
+     * goes, nor is what it had not begun ever run. */
+    assert(run_background(1) == 1);
+    XGL_WorldShutdown();
+    assert(background_stops == 2 && !background_waiting_count && !xgl_build_job_count);
+    assert(!xgl_cache_bytes && !live_blocks);
+
+    /* The worker finds no memory for a mesh: the face keeps what it has
+     * and asks again after a while, as when the main thread finds none. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    begin_frame();
+    fail_alloc_after = 0;
+    assert(run_background(1) == 1);
+    fail_alloc_after = -1;
+    assert(run_background(1) == 1);
+    begin_frame();
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_FAILURES] == 1 && profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1);
+    assert(!xgl_surfaces[1].detail.vertices && xgl_surfaces[0].detail.vertices);
+    assert(xgl_surfaces[1].detail_retry == r_framecount + XGL_DETAIL_RETRY_FRAMES && !xgl_surfaces[1].building);
+    assert(captured_count == 6 + 48);
+
+    /* No room in the cache for what the worker built: it is thrown away,
+     * the face keeps what it has, and asks again after a while. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    begin_frame();
+    assert(run_background(2) == 2);
+    bytes = xgl_cache_bytes;
+    xgl_cache_bytes = XGL_WORLD_CACHE_BYTES;
+    begin_frame();
+    xgl_cache_bytes = bytes;
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_FAILURES] == 2 && !profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS]);
+    assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[1].detail.vertices && captured_count == 12);
+    assert(!xgl_build_job_count && !background_waiting_count);
+    assert(xgl_surfaces[0].detail_retry == r_framecount + XGL_DETAIL_RETRY_FRAMES);
+    assert(xgl_surfaces[1].detail_retry == r_framecount + XGL_DETAIL_RETRY_FRAMES);
+    frame = xgl_surfaces[0].detail_retry;
+    begin_frame();
+    assert(!background_waiting_count);
+    r_framecount = frame - 1;
+    begin_frame();
+    assert(background_waiting_count == 2);
+    assert(run_background(2) == 2);
+    begin_frame();
+    assert(captured_count == 48 + 192);
+
+    /* The worker has room for so many jobs, and the last two places are
+     * for boxes alone: the walls of a room just entered, which are asked
+     * for first in every frame, cannot take them all. Here the walls'
+     * thirty are taken. Two boxes are given a place each; a third waits,
+     * and so do the walls. */
+    setup_pair(32, 64, 0, 128);
+    xgl_detailtris.value = 0;
+    begin_frame();
+    for (i = 0; i < 3; ++i) {
+        externals[i] = test_model; external_surfaces[i] = pair_surfaces[1];
+        externals[i].surfaces = &external_surfaces[i];
+        externals[i].numsurfaces = externals[i].nummodelsurfaces = 1;
+        memset(&entities[i], 0, sizeof(entities[i]));
+        entities[i].model = &externals[i];
+        XGL_DrawBrushModel(&entities[i]); /* Their plain meshes. */
+    }
+    xgl_detailtris.value = 4096;
+    smp_active = 1;
+    assert(XGL_BUILD_JOBS - XGL_BUILD_JOBS_BOXES == 30);
+    take_places(XGL_BUILD_JOBS - XGL_BUILD_JOBS_BOXES);
+    begin_frame();
+    assert(!background_waiting_count && !xgl_surfaces[0].building && !xgl_surfaces[1].building);
+    for (i = 0; i < 3; ++i) XGL_DrawBrushModel(&entities[i]);
+    assert(background_waiting_count == 2 && xgl_build_job_count == XGL_BUILD_JOBS);
+    assert(XGL_BrushModelFace(&externals[0], &external_surfaces[0])->building);
+    assert(XGL_BrushModelFace(&externals[1], &external_surfaces[1])->building);
+    assert(!XGL_BrushModelFace(&externals[2], &external_surfaces[2])->building);
+    assert(!background_stops);
+    /* A place freed is the next one asked for. */
+    for (i = 0; i < XGL_BUILD_JOBS - XGL_BUILD_JOBS_BOXES; ++i) xgl_build_jobs[i].active = 0;
+    xgl_build_job_count = 2;
+    begin_frame();
+    for (i = 0; i < 3; ++i) XGL_DrawBrushModel(&entities[i]);
+    assert(background_waiting_count == 5 && xgl_build_job_count == 5);
+    assert(run_background(5) == 5);
+    begin_frame();
+    captured_count = 0;
+    for (i = 0; i < 3; ++i) XGL_DrawBrushModel(&entities[i]);
+    assert(captured_count == 3 * 192 && !xgl_build_job_count);
+    XGL_Flush();
+
+    /* The worker switched off with meshes built and not handed over: they
+     * are taken over all the same, and the main thread builds from then on. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    begin_frame();
+    assert(run_background(1) == 1 && background_waiting_count == 1);
+    assert(run_background(1) == 1);
+    smp_active = 0;
+    stops = background_stops;
+    begin_frame();
+    assert(captured_count == 48 + 192 && !xgl_build_job_count && background_stops == stops);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    /* Or with some not built yet: the first mesh the main thread builds
+     * itself gives those up, and it builds them too. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 2);
+    smp_active = 0;
+    begin_frame();
+    assert(xgl_surfaces[0].building && xgl_surfaces[1].building && captured_count == 12);
+    XGL_WorldBuildsStop();
+    assert(!xgl_surfaces[0].building && !xgl_surfaces[1].building && !xgl_build_job_count);
+    begin_frame();
+    assert(captured_count == 48 + 192 && !background_waiting_count);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    XGL_WorldShutdown();
+    free_mesh_copy(&wanted[0]); free_mesh_copy(&wanted[1]);
+}
+
+/* The same for the meshes of walls cut along the shapes of their textures:
+ * the worker cuts them, from what the main thread worked out of the wall's
+ * step beforehand. */
+static void test_worker_cuts(void)
+{
+    mesh_copy_t wanted;
+    const xgl_surface_cache_t *wall;
+    float z;
+    int i, triangles, step, most, need, near_step, frames, blocks;
+
+    /* Cut by the main thread, to compare with. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    begin_frame();
+    triangles = check_shape_frame(0, 0);
+    step = xgl_surfaces[0].shape_step;
+    assert(step > 0);
+    copy_mesh(&wanted, &xgl_surfaces[0].detail);
+
+    /* With a worker: asked for at once, drawn plain meanwhile, and cut the
+     * same when the worker has done. No texture is made ready for it: the
+     * pieces have their colors from the division. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 1 && waiting_face(0) == &xgl_surfaces[0]);
+    assert(xgl_surfaces[0].building == XGL_BUILDING_CUT && !xgl_surfaces[0].shape_step);
+    assert(captured_count == 6 && !profile_counts[XGL_PROFILE_WORLD_SHAPE_SURFACES] && !texture_prepares);
+    i = box_calls;
+    assert(run_background(1) == 1);
+    begin_frame();
+    assert(check_shape_frame(0, 0) == triangles && xgl_surfaces[0].shape_step == step);
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1 && profile_counts[XGL_PROFILE_WORLD_SHAPE_SURFACES] == 1);
+    assert(!xgl_surfaces[0].building && !xgl_build_job_count && box_calls == i);
+    same_mesh(&wanted, &xgl_surfaces[0].detail);
+    begin_frame();
+    assert(check_shape_frame(0, 0) == triangles && !background_waiting_count);
+    free_mesh_copy(&wanted);
+
+    /* The texture is loaded again as another picture while the worker has
+     * the wall to cut: the division it was to cut along goes, and the
+     * worker is stopped before it does. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    smp_active = 1;
+    begin_frame();
+    assert(background_waiting_count == 1 && xgl_surfaces[0].building == XGL_BUILDING_CUT);
+    i = background_stops;
+    shape_texels[0] = shape_images[1];
+    ++texture_revision;
+    assert(XGL_TextureShapes(&test_texture));
+    assert(background_stops == i + 1 && !background_waiting_count && !xgl_build_job_count);
+    assert(!xgl_surfaces[0].building && !xgl_surfaces[0].detail_attempted);
+    XGL_WorldShutdown();
+    assert(!live_blocks);
+
+    /* A face too large for the step asked: the worker cuts it at the finest
+     * step that fits, and the face is told which, as when the main thread
+     * finds it out. */
+    for (i = 0; i < 2; ++i) {
+        setup_shapes();
+        test_vertices[1].position[0] *= 2; test_vertices[2].position[0] *= 2;
+        test_vertices[2].position[1] *= 2; test_vertices[3].position[1] *= 2;
+        memset(shape_light, 64, sizeof(shape_light));
+        test_surface.samples = shape_light;
+        test_surface.extents[0] = test_surface.extents[1] = 256;
+        xgl_subdivide.value = 256;
+        XGL_WorldNewMap();
+        smp_active = i;
+        begin_frame();
+        if (i) {
+            assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[0].shape_most);
+            assert(run_background(1) == 1);
+            begin_frame();
+            assert(xgl_surfaces[0].shape_most == most && xgl_surfaces[0].shape_step == step);
+            assert(xgl_surfaces[0].shape_need == need && xgl_surfaces[0].detail.count / 3 == triangles);
+            /* It asks for nothing finer again. */
+            begin_frame();
+            assert(!background_waiting_count && captured_count == triangles * 3);
+        }
+        most = xgl_surfaces[0].shape_most; step = xgl_surfaces[0].shape_step;
+        need = xgl_surfaces[0].shape_need; triangles = xgl_surfaces[0].detail.count / 3;
+        assert(most > 1 && step == most - 1 && need > step && triangles > 2);
+    }
+
+    /* The wall goes too far off for any cut while the worker still has the
+     * cutting of it: that is wanted no longer, and the ordinary finer mesh
+     * is asked for in its place at once. What comes of the cutting is
+     * thrown away. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    xgl_detaildistance.value = 768;
+    xgl_shapereach.value = 1.25f;
+    pattern_material = 1;
+    smp_active = 1;
+    r_origin[2] = 300;
+    begin_frame();
+    assert(background_waiting_count == 1 && xgl_surfaces[0].building == XGL_BUILDING_CUT);
+    r_origin[2] = 600; /* Beyond where it is kept cut, and too small for a finer mesh. */
+    begin_frame();
+    assert(xgl_surfaces[0].shape_need == 0);
+    r_origin[2] = 500;
+    begin_frame();
+    assert(xgl_surfaces[0].shape_need == 0 && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+    assert(background_waiting_count == 2 && !waiting_face(0) && waiting_face(1) == &xgl_surfaces[0]);
+    blocks = live_blocks;
+    assert(run_background(2) == 2 && live_blocks == blocks + 2);
+    begin_frame();
+    assert(live_blocks == blocks + 1 && profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1);
+    assert(xgl_surfaces[0].detail.vertices && !xgl_surfaces[0].shape_step && !XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    assert(captured_count > 6 && !profile_counts[XGL_PROFILE_WORLD_SHAPE_SURFACES] && !xgl_build_job_count);
+    /* And the other way: near enough to be cut while the worker has the
+     * ordinary mesh still to build. */
+    XGL_WorldNewMap();
+    r_origin[2] = 500;
+    begin_frame();
+    assert(background_waiting_count == 1 && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+    r_origin[2] = 300;
+    begin_frame();
+    assert(xgl_surfaces[0].shape_need > 0 && xgl_surfaces[0].building == XGL_BUILDING_CUT);
+    assert(background_waiting_count == 2 && !waiting_face(0) && waiting_face(1) == &xgl_surfaces[0]);
+    assert(run_background(2) == 2);
+    begin_frame();
+    assert(XGL_SurfaceIsCut(&xgl_surfaces[0]) && profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 1);
+    assert(profile_counts[XGL_PROFILE_WORLD_SHAPE_SURFACES] == 1 && !xgl_build_job_count);
+
+    /* A wall is made coarser when its turn comes, as before, and the turn
+     * is marked taken when the coarser mesh is taken over. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    xgl_detailbuild.value = 128;
+    smp_active = 1;
+    r_origin[2] = 30;
+    begin_frame();
+    assert(run_background(1) == 1);
+    begin_frame();
+    near_step = xgl_surfaces[0].shape_step;
+    assert(near_step > 0 && XGL_SurfaceIsCut(&xgl_surfaces[0]));
+    for (z = 30; z < 700; z += 1) {
+        step = XGL_SurfaceShapeStep(&test_surface, z * z);
+        if (xgl_shape_levels[step] * 2 <= xgl_shape_levels[near_step]) break;
+    }
+    assert(z < 700 && step > 0);
+    r_origin[2] = z;
+    for (frames = 0; frames < 8 && !background_waiting_count; ++frames) {
+        begin_frame();
+        if (r_framecount % XGL_SHAPE_COARSEN) assert(!background_waiting_count);
+    }
+    assert(background_waiting_count == 1 && r_framecount % XGL_SHAPE_COARSEN == 0);
+    assert(xgl_surfaces[0].shape_step == near_step && xgl_coarsen_frame != r_framecount);
+    assert(run_background(1) == 1);
+    begin_frame();
+    wall = XGL_WallOf(&xgl_surfaces[0]);
+    assert(xgl_surfaces[0].shape_step == step && xgl_coarsen_wall == wall && xgl_coarsen_frame == r_framecount);
+    XGL_WorldShutdown();
+    assert(!live_blocks);
+}
+
+/* The walls that wait for the worker are drawn after the others, and what
+ * the worker has built by then is taken over first: a mesh it is quick
+ * with is drawn in the frame that asked for it. */
+static void test_worker_same_frame(void)
+{
+    mesh_copy_t wanted[2];
+    const xgl_surface_cache_t *wall;
+    float z;
+    int step, near_step, far_triangles, near_triangles, frames;
+
+    setup_pair(32, 64, 0, 128);
+    begin_frame();
+    copy_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    copy_mesh(&wanted[1], &xgl_surfaces[1].detail);
+
+    /* The worker builds the first that was asked for, the larger, while
+     * the frame's walls are drawn. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    midframe_jobs = 1;
+    begin_frame();
+    midframe_jobs = 0;
+    assert(background_waiting_count == 1 && xgl_build_job_count == 1 && waiting_face(0) == &xgl_surfaces[0]);
+    assert(xgl_surfaces[1].detail.vertices && !xgl_surfaces[1].building);
+    assert(xgl_surfaces[1].detail_frame == r_framecount && xgl_surfaces[1].detail_used == r_framecount);
+    assert(captured_count == 6 + 192 && xgl_detail_used == 64);
+    assert(profile_counts[XGL_PROFILE_WORLD_DETAIL_SURFACES] == 1);
+    assert(profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS] == 2 + 1);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    /* The other is as it was: plain, waiting, and not marked for a frame. */
+    assert(!xgl_surfaces[0].detail.vertices && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+    assert(xgl_surfaces[0].detail_frame == -1);
+    /* Both at once. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    midframe_jobs = 2;
+    begin_frame();
+    assert(!background_waiting_count && !xgl_build_job_count);
+    assert(captured_count == 48 + 192 && xgl_detail_used == 16 + 64);
+    same_mesh(&wanted[0], &xgl_surfaces[0].detail);
+    same_mesh(&wanted[1], &xgl_surfaces[1].detail);
+    /* And nothing more is asked for in the frames after. */
+    begin_frame();
+    assert(!background_waiting_count && captured_count == 48 + 192);
+    assert(!profile_counts[XGL_PROFILE_WORLD_MESH_BUILDS]);
+
+    /* A mesh that comes so takes only what the frame's allowance has left,
+     * and the higher rank is served first, as in every later frame: here
+     * the larger face has its mesh and the smaller, found first by the
+     * traversal, has not room for its own. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    xgl_detailtris.value = 70;
+    midframe_jobs = 2;
+    begin_frame();
+    midframe_jobs = 0;
+    assert(xgl_surfaces[0].detail.vertices && xgl_surfaces[1].detail.vertices);
+    assert(captured_count == 6 + 192 && xgl_detail_used == 64);
+    assert(xgl_surfaces[1].detail_frame == r_framecount && xgl_surfaces[0].detail_frame == -1);
+    begin_frame();
+    assert(captured_count == 6 + 192 && xgl_detail_used == 64);
+    /* With no allowance left at all it waits for a later frame. */
+    setup_pair(32, 64, 0, 128);
+    smp_active = 1;
+    xgl_detailtris.value = 63;
+    midframe_jobs = 2;
+    begin_frame();
+    midframe_jobs = 0;
+    assert(xgl_surfaces[1].detail.vertices && xgl_surfaces[1].detail_frame == -1);
+    assert(captured_count == 48 + 6 && xgl_detail_used == 16);
+
+    /* Where a dynamic light reaches some walls only, they are drawn apart
+     * from the rest, and each kind has its waiting walls last. What was
+     * taken over when the first kind was drawn serves the second too. */
+    setup_pair(0, 128, 1024, 128);
+    xgl_detaildistance.value = 4096;
+    smp_active = 1;
+    midframe_jobs = 2;
+    XGL_Flush(); ++r_framecount; captured_count = captured_calls = 0;
+    efrag_before = efrag_calls;
+    memset(profile_counts, 0, sizeof(profile_counts));
+    set_frustum(0);
+    XGL_DrawWorld();
+    midframe_jobs = 0;
+    assert(xgl_light_split && captured_count == 192 && captured_lit == 1);
+    assert(xgl_surfaces[0].detail_frame == r_framecount && !xgl_build_job_count);
+    assert(xgl_surfaces[1].detail.vertices && xgl_surfaces[1].detail_frame == XGL_DETAIL_PENDING);
+    XGL_DrawWorldUnlit();
+    assert(captured_count == 384 && captured_lit == 0 && xgl_detail_used == 128);
+    assert(xgl_surfaces[1].detail_frame == r_framecount);
+    XGL_DrawWorldSpecial();
+    XGL_WorldShutdown();
+    free_mesh_copy(&wanted[0]); free_mesh_copy(&wanted[1]);
+
+    /* A wall cut along shapes that is cut finer as the viewer comes near:
+     * the finer mesh takes the place of the coarser in the same frame, and
+     * the frame counts the triangles it draws. */
+    setup_shapes();
+    r_fullbright.value = 1;
+    xgl_detaildensity.value = 160;
+    xgl_detailbuild.value = 128;
+    smp_active = 1;
+    r_origin[2] = 30;
+    begin_frame();
+    assert(run_background(1) == 1);
+    begin_frame();
+    near_step = xgl_surfaces[0].shape_step;
+    near_triangles = xgl_surfaces[0].detail.count / 3;
+    for (z = 30; z < 700; z += 1) {
+        step = XGL_SurfaceShapeStep(&test_surface, z * z);
+        if (xgl_shape_levels[step] * 2 <= xgl_shape_levels[near_step]) break;
+    }
+    assert(z < 700 && step > 0);
+    XGL_WorldNewMap();
+    r_origin[2] = z;
+    begin_frame();
+    assert(run_background(1) == 1);
+    begin_frame();
+    far_triangles = xgl_surfaces[0].detail.count / 3;
+    assert(xgl_surfaces[0].shape_step == step && far_triangles < near_triangles);
+    assert(captured_count == far_triangles * 3 && xgl_detail_used == far_triangles);
+    r_origin[2] = 30;
+    midframe_jobs = 1;
+    begin_frame();
+    assert(xgl_surfaces[0].shape_step == near_step && !xgl_surfaces[0].building && !xgl_build_job_count);
+    assert(captured_count == near_triangles * 3 && xgl_detail_used == near_triangles);
+    assert(check_shape_frame(0, 0) == near_triangles);
+    /* The other way it waits its turn, and is then made coarser in the
+     * frame that asks, the turn marked taken. */
+    r_origin[2] = z;
+    for (frames = 0; frames < 8 && xgl_surfaces[0].shape_step == near_step; ++frames) {
+        begin_frame();
+        if (r_framecount % XGL_SHAPE_COARSEN) assert(xgl_surfaces[0].shape_step == near_step);
+    }
+    wall = XGL_WallOf(&xgl_surfaces[0]);
+    assert(xgl_surfaces[0].shape_step == step && r_framecount % XGL_SHAPE_COARSEN == 0);
+    assert(xgl_coarsen_wall == wall && xgl_coarsen_frame == r_framecount);
+    assert(captured_count == far_triangles * 3 && xgl_detail_used == far_triangles);
+    midframe_jobs = 0;
+
+    /* The worker finds that a wall has nothing to be cut into after all,
+     * while the frame draws it with the mesh it had: that mesh goes, the
+     * wall is drawn plain, and its triangles are counted no longer. */
+    r_origin[2] = 30;
+    midframe_jobs = midframe_nothing = 1;
+    begin_frame();
+    midframe_jobs = midframe_nothing = 0;
+    assert(!xgl_surfaces[0].detail.vertices && !xgl_surfaces[0].shape_step && xgl_surfaces[0].shape_most == 1);
+    assert(captured_count == 6 && !xgl_detail_used && !xgl_build_job_count);
+    begin_frame();
+    assert(captured_count == 6 && !background_waiting_count);
+    XGL_WorldShutdown();
+    assert(!live_blocks);
+}
+
+/* The faces outside the view are asked for too, with the worker: but they
+ * may fill only so many of its places, and those in view the rest. */
+static void test_worker_hidden(void)
+{
+    int i, turbulent;
+    for (turbulent = 0; turbulent < 2; ++turbulent) {
+        setup_world();
+        xgl_subdivide.value = 256;
+        pattern_material = 1; /* A dark disc: the face has a detailed mesh. */
+        if (turbulent) test_surface.flags = SURF_DRAWTURB;
+        for (i = 0; i < 3; ++i) {
+            test_node.minmaxs[i] = -2048; test_node.minmaxs[3 + i] = 2048;
+            test_leaves[1].minmaxs[i] = test_leaves[2].minmaxs[i] = -2048;
+            test_leaves[1].minmaxs[3 + i] = test_leaves[2].minmaxs[3 + i] = 2048;
+        }
+        /* Standing back from the face and looking away from it. */
+        r_origin[0] = -200; r_origin[1] = 64; r_origin[2] = 32;
+        set_view(-1, 0, 0, 0, 1, 0, 0, 0, 1);
+        smp_active = 1;
+        assert(XGL_BUILD_JOBS_HIDDEN == 16 && XGL_BUILD_JOBS_HIDDEN < XGL_BUILD_JOBS - XGL_BUILD_JOBS_BOXES);
+        /* The cache is started for the map before the places are taken:
+         * starting it stops whatever the worker has in hand. */
+        XGL_WorldNewMap();
+        assert(xgl_surfaces && !xgl_build_job_count);
+        /* As many as they may fill are in hand: it has its plain mesh
+         * from the main thread, and the finer one is not asked for. */
+        take_places(XGL_BUILD_JOBS_HIDDEN);
+        begin_frame();
+        assert(profile_counts[XGL_PROFILE_WORLD_HIDDEN_SURFACES] == 1 && xgl_surfaces[0].coarse.vertices);
+        assert(!background_waiting_count && !xgl_surfaces[0].building && !xgl_surfaces[0].detail_attempted);
+        begin_frame();
+        assert(!background_waiting_count && !xgl_surfaces[0].building && !xgl_surfaces[0].detail_attempted);
+        /* Turning round: a face in view has a place. */
+        set_view(1, 0, 0, 0, -1, 0, 0, 0, 1);
+        begin_frame();
+        assert(!profile_counts[XGL_PROFILE_WORLD_HIDDEN_SURFACES]);
+        assert(background_waiting_count == 1 && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+        assert(xgl_build_job_count == XGL_BUILD_JOBS_HIDDEN + 1);
+        XGL_WorldBuildsStop();
+        assert(!xgl_build_job_count && !xgl_surfaces[0].building);
+        /* With one place fewer in hand the face outside the view is asked
+         * for, and is ready when the view turns to it. */
+        set_view(-1, 0, 0, 0, 1, 0, 0, 0, 1);
+        take_places(XGL_BUILD_JOBS_HIDDEN - 1);
+        begin_frame();
+        assert(background_waiting_count == 1 && xgl_surfaces[0].building == XGL_BUILDING_PLAIN);
+        assert(captured_count == 0);
+        assert(run_background(1) == 1);
+        begin_frame();
+        assert(xgl_surfaces[0].detail.vertices && captured_count == 0 && !xgl_detail_used);
+        set_view(1, 0, 0, 0, -1, 0, 0, 0, 1);
+        begin_frame();
+        assert(captured_count == xgl_surfaces[0].detail.count && captured_count > 6);
+        assert(!background_waiting_count);
+        for (i = 0; i < XGL_BUILD_JOBS_HIDDEN - 1; ++i) xgl_build_jobs[i].active = 0;
+        xgl_build_job_count = 0;
+        XGL_WorldShutdown();
+        assert(!live_blocks);
+    }
+}
+
 int main(void)
 {
     test_adaptive_detail();
@@ -3937,6 +4855,10 @@ int main(void)
     test_shape_grain_setting();
     test_shape_limits();
     test_shape_many_pieces();
+    test_worker_builds();
+    test_worker_cuts();
+    test_worker_same_frame();
+    test_worker_hidden();
     XGL_WorldShutdown();
     assert(xgl_cache_bytes == 0 && xgl_surfaces == NULL);
     puts("XGL world/light contracts passed");

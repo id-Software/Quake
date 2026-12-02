@@ -97,6 +97,15 @@ times overlap the stages and one another; do not add them to a frame total.
   (`main wait`), both waiting and running jobs the worker had not started;
   and how many jobs per frame the main thread ran itself. Use the job counts
   to check whether a scene exercises the worker at all.
+- **SMP mesh building**: detailed wall meshes the worker built per frame and
+  its time in them, where a second processor builds them (see
+  [multiprocessor rendering](render.md#multiprocessor-rendering)). That
+  time is outside every frame's own: it overlaps whatever the main thread
+  was doing and is in no stage. The `mesh builds` time among the detail
+  times is then only the main thread's own, the coarse meshes of faces
+  first seen; meshes and vertices built are counted in the world counters
+  in the frame the main thread takes them over. Both figures are zero with
+  one processor, where the main thread builds every mesh.
 
 ### Counters
 

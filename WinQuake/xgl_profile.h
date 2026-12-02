@@ -33,6 +33,7 @@ typedef enum {
     XGL_PROFILE_SMP_PREPASS,
     XGL_PROFILE_SMP_WORKER,
     XGL_PROFILE_SMP_WAIT,
+    XGL_PROFILE_SMP_BACKGROUND,
     XGL_PROFILE_SECTION_COUNT
 } xgl_profile_section_t;
 
@@ -75,6 +76,7 @@ typedef enum {
     XGL_PROFILE_ALIAS_POINTS,
     XGL_PROFILE_SMP_JOBS,
     XGL_PROFILE_SMP_HELPED,
+    XGL_PROFILE_SMP_BACKGROUND_JOBS,
     XGL_PROFILE_WORLD_EVICTIONS,
     XGL_PROFILE_WORLD_DETAIL_SURFACES,
     XGL_PROFILE_WORLD_DETAIL_TRIANGLES,
@@ -117,6 +119,8 @@ double XGL_ProfileDetailNow(void);
  * then collect its measured wall time after it finishes. */
 int XGL_ProfileDetailEnabled(void);
 void XGL_ProfileSMPWork(unsigned long completed_jobs, double worker_seconds);
+/* The same for the worker's background jobs, which no frame waits for. */
+void XGL_ProfileSMPBackground(unsigned long completed_jobs, double worker_seconds);
 void XGL_ProfileAdd(xgl_profile_section_t section, double start);
 void XGL_ProfileCount(xgl_profile_counter_t counter, unsigned long count);
 void XGL_ProfileDrawBegin(xgl_profile_draw_scope_t *scope);

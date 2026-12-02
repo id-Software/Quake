@@ -48,6 +48,8 @@ cvar_t *Cvar_FindVar(char *name)
 }
 double Sys_FloatTime(void) { ++clock_calls; return clock_time; }
 double XGL_ProfileNow(void) { return 0; }
+static int on_worker;
+int XGL_SMPOnWorker(void) { return on_worker; }
 void XGL_ProfileAdd(xgl_profile_section_t section, double start)
 {
     assert(section == XGL_PROFILE_AUDIO && start == 0);
@@ -365,11 +367,22 @@ static void test_service_and_settings(void)
     XGL_AudioUpdate(); assert(extra_calls == 2);
     clock_time = .5;
     XGL_AudioUpdate(); assert(extra_calls == 3);
+    /* Sound is the main thread's: called from the worker, which shares some
+     * of a map's loading, it does nothing, not so much as read the clock. */
+    before = clock_calls;
+    clock_time = 9;
+    on_worker = 1;
+    XGL_AudioUpdate();
+    assert(extra_calls == 3 && clock_calls == before);
+    on_worker = 0;
+    XGL_AudioUpdate(); assert(extra_calls == 4);
+    clock_time = .5;
+    XGL_AudioUpdate(); assert(extra_calls == 5);
     before = clock_calls;
     snd_blocked = 1; XGL_AudioUpdate();
     snd_blocked = 0; sound_started = 0; XGL_AudioUpdate();
     sound_started = 1; snd_noextraupdate.value = 1; XGL_AudioUpdate();
-    assert(clock_calls == before && extra_calls == 3);
+    assert(clock_calls == before && extra_calls == 5);
     snd_noextraupdate.value = 0;
     SNDDMA_Shutdown(); XGL_AudioUpdate();
     assert(clock_calls == before && !shm->soundalive);

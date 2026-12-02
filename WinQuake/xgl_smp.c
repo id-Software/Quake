@@ -7,6 +7,7 @@
 #include "quakedef.h"
 #include "xgl_render.h"
 #include "xgl_profile.h"
+#include "xgl_audio.h"
 #include "xgl_smp.h"
 
 /* Large enough for every job the renderer prepares in one frame. */
@@ -20,9 +21,16 @@ typedef struct {
 
 static cvar_t xgl_smp = {"xgl_smp", "-1", true, false, 0, NULL};
 static int xgl_smp_registered, xgl_smp_initialized, xgl_smp_active;
-static int xgl_smp_applied_mode;
+/* The mode the worker was last started or stopped for, and the mode last
+ * reported: the first map may load, and want the worker, before the screen
+ * reports anything. */
+static int xgl_smp_applied_mode, xgl_smp_reported_mode, xgl_smp_start_error;
 static long xgl_smp_online;
 static pthread_t xgl_smp_worker;
+/* The thread that called Init: written before any worker exists, and only
+ * read afterwards. */
+static pthread_t xgl_smp_main;
+static int xgl_smp_main_known;
 
 /* The mutex protects the queue, the in-flight flag, and the stop request.
  * The worker releases it during computation. The main thread owns the
@@ -34,23 +42,49 @@ static xgl_smp_job_t xgl_smp_queue[XGL_SMP_QUEUE_SIZE];
 static int xgl_smp_head, xgl_smp_count, xgl_smp_running, xgl_smp_stop;
 static unsigned long xgl_smp_profiled_jobs;
 static double xgl_smp_profiled_seconds;
+/* The background jobs, under the same mutex: those waiting, whether one is
+ * running, and the arguments of those that have run, until collected. */
+static pthread_cond_t xgl_smp_background_idle = PTHREAD_COND_INITIALIZER;
+static xgl_smp_job_t xgl_smp_background[XGL_SMP_BACKGROUND];
+static void *xgl_smp_finished[XGL_SMP_BACKGROUND];
+static int xgl_smp_background_head, xgl_smp_background_count, xgl_smp_background_running;
+static int xgl_smp_finished_head, xgl_smp_finished_count;
+static unsigned long xgl_smp_background_jobs;
+static double xgl_smp_background_seconds;
+/* XGL_SMPLock: its users' own, and nothing to do with the queues. */
+static pthread_mutex_t xgl_smp_users = PTHREAD_MUTEX_INITIALIZER;
+/* The work XGL_SMPShare is handing out. */
+static struct {
+    void (*function)(void *, int, int);
+    void *context;
+    int count, next;
+} xgl_smp_share;
 
 static void *xgl_smp_worker_main(void *unused)
 {
     xgl_smp_job_t job;
     struct timeval start, end;
     double elapsed;
-    int timed;
+    int timed, background;
     (void)unused;
     pthread_mutex_lock(&xgl_smp_mutex);
     for (;;) {
-        while (!xgl_smp_count && !xgl_smp_stop)
+        while (!xgl_smp_count && !xgl_smp_background_count && !xgl_smp_stop)
             pthread_cond_wait(&xgl_smp_work, &xgl_smp_mutex);
-        if (!xgl_smp_count) break;
-        job = xgl_smp_queue[xgl_smp_head];
-        xgl_smp_head = (xgl_smp_head + 1) % XGL_SMP_QUEUE_SIZE;
-        --xgl_smp_count;
-        xgl_smp_running = 1;
+        /* A frame's jobs come before any background job. Asked to stop, the
+         * worker first finishes whatever of either kind was accepted. */
+        background = !xgl_smp_count;
+        if (!background) {
+            job = xgl_smp_queue[xgl_smp_head];
+            xgl_smp_head = (xgl_smp_head + 1) % XGL_SMP_QUEUE_SIZE;
+            --xgl_smp_count;
+            xgl_smp_running = 1;
+        } else if (xgl_smp_background_count) {
+            job = xgl_smp_background[xgl_smp_background_head];
+            xgl_smp_background_head = (xgl_smp_background_head + 1) % XGL_SMP_BACKGROUND;
+            --xgl_smp_background_count;
+            xgl_smp_background_running = 1;
+        } else break;
         pthread_mutex_unlock(&xgl_smp_mutex);
         timed = job.profile && gettimeofday(&start, NULL) == 0;
         job.function(job.argument);
@@ -58,6 +92,19 @@ static void *xgl_smp_worker_main(void *unused)
         if (timed && gettimeofday(&end, NULL) == 0)
             elapsed = (end.tv_sec - start.tv_sec) + (end.tv_usec - start.tv_usec) * 1e-6;
         pthread_mutex_lock(&xgl_smp_mutex);
+        if (background) {
+            if (job.profile) {
+                ++xgl_smp_background_jobs;
+                if (elapsed > 0) xgl_smp_background_seconds += elapsed;
+            }
+            /* Submit leaves room for every job it accepts to finish. */
+            xgl_smp_finished[(xgl_smp_finished_head + xgl_smp_finished_count) % XGL_SMP_BACKGROUND] =
+                job.argument;
+            ++xgl_smp_finished_count;
+            xgl_smp_background_running = 0;
+            pthread_cond_broadcast(&xgl_smp_background_idle);
+            continue;
+        }
         if (job.profile) {
             ++xgl_smp_profiled_jobs;
             if (elapsed > 0) xgl_smp_profiled_seconds += elapsed;
@@ -101,11 +148,10 @@ static void xgl_smp_stop_worker(void)
     xgl_smp_active = 0;
 }
 
-void XGL_SMPUpdate(void)
+/* The mode the settings ask for: -1 automatic, 0 off, 1 on. */
+static int xgl_smp_mode(void)
 {
-    const char *name, *status;
-    int mode, wanted, error;
-    if (!xgl_smp_initialized) return;
+    int mode;
     mode = xgl_smp.value < 0 ? -1 : xgl_smp.value > 0;
     /* Also by name. A command-line option ends at a minus sign, so -1
      * cannot be given there, and "auto" can. */
@@ -114,13 +160,37 @@ void XGL_SMPUpdate(void)
         else if (!Q_strcasecmp(xgl_smp.string, "on")) mode = 1;
         else if (!Q_strcasecmp(xgl_smp.string, "off")) mode = 0;
     }
+    return mode;
+}
+
+/* Start or stop the worker for a mode, if it is not the one last applied. */
+static void xgl_smp_apply(int mode)
+{
+    int wanted;
     if (mode == xgl_smp_applied_mode) return;
     xgl_smp_applied_mode = mode;
     wanted = mode == -1 ? xgl_smp_online > 1 : mode;
-    name = mode == -1 ? "auto" : mode ? "forced on" : "forced off";
-    error = 0;
-    if (wanted && !xgl_smp_active) error = xgl_smp_start_worker();
+    xgl_smp_start_error = 0;
+    if (wanted && !xgl_smp_active) xgl_smp_start_error = xgl_smp_start_worker();
     if (!wanted && xgl_smp_active) xgl_smp_stop_worker();
+}
+
+void XGL_SMPPrepare(void)
+{
+    if (!xgl_smp_initialized) return;
+    xgl_smp_apply(xgl_smp_mode());
+}
+
+void XGL_SMPUpdate(void)
+{
+    const char *name, *status;
+    int mode;
+    if (!xgl_smp_initialized) return;
+    mode = xgl_smp_mode();
+    xgl_smp_apply(mode);
+    if (mode == xgl_smp_reported_mode) return;
+    xgl_smp_reported_mode = mode;
+    name = mode == -1 ? "auto" : mode ? "forced on" : "forced off";
 
     /* SafePrintf writes to the terminal and the game console without
      * triggering a nested screen update during startup or a mode change. */
@@ -129,7 +199,8 @@ void XGL_SMPUpdate(void)
         Con_SafePrintf("XGL SMP: %s, %ld online CPU(s), %s\n", name, xgl_smp_online, status);
     else
         Con_SafePrintf("XGL SMP: %s, online CPU count unavailable, %s\n", name, status);
-    if (error) Con_SafePrintf("XGL SMP worker startup failed: %s\n", strerror(error));
+    if (xgl_smp_start_error)
+        Con_SafePrintf("XGL SMP worker startup failed: %s\n", strerror(xgl_smp_start_error));
 }
 
 void XGL_SMPInit(void)
@@ -140,11 +211,15 @@ void XGL_SMPInit(void)
         xgl_smp_registered = 1;
     }
     xgl_smp_online = sysconf(_SC_NPROCESSORS_ONLN);
-    xgl_smp_applied_mode = -2;
+    xgl_smp_main = pthread_self();
+    xgl_smp_main_known = 1;
+    xgl_smp_applied_mode = xgl_smp_reported_mode = -2;
+    xgl_smp_start_error = 0;
     xgl_smp_initialized = 1;
-    /* The mode is taken up, and reported, by the first XGL_SMPUpdate: the
-     * screen calls it once the startup commands have run, so that a saved
-     * setting the command line overrides is neither acted on nor reported. */
+    /* The mode is taken up by the first XGL_SMPPrepare or XGL_SMPUpdate and
+     * reported by the first XGL_SMPUpdate: the screen calls that once the
+     * startup commands have run, so that a saved setting the command line
+     * overrides is not reported. */
 }
 
 void XGL_SMPShutdown(void)
@@ -156,6 +231,16 @@ void XGL_SMPShutdown(void)
 int XGL_SMPActive(void)
 {
     return xgl_smp_active;
+}
+
+int XGL_SMPParallel(void)
+{
+    return xgl_smp_active && xgl_smp_online > 1;
+}
+
+int XGL_SMPOnWorker(void)
+{
+    return xgl_smp_main_known && !pthread_equal(pthread_self(), xgl_smp_main);
 }
 
 int XGL_SMPSubmit(void (*function)(void *), void *argument)
@@ -172,7 +257,7 @@ int XGL_SMPSubmit(void (*function)(void *), void *argument)
         xgl_smp_queue[tail].argument = argument;
         xgl_smp_queue[tail].profile = XGL_ProfileDetailEnabled();
         ++xgl_smp_count;
-        if (xgl_smp_count == 1) pthread_cond_signal(&xgl_smp_work);
+        pthread_cond_signal(&xgl_smp_work);
     }
     pthread_mutex_unlock(&xgl_smp_mutex);
     return accepted;
@@ -213,4 +298,133 @@ void XGL_SMPWait(void)
     pthread_mutex_unlock(&xgl_smp_mutex);
     if (pending) XGL_ProfileAdd(XGL_PROFILE_SMP_WAIT, start);
     if (jobs) XGL_ProfileSMPWork(jobs, seconds);
+}
+
+/* Wait a fiftieth of a second, or less, for the worker to finish the
+ * frame jobs it has. Returns whether it has finished them. */
+static int xgl_smp_wait_briefly(void)
+{
+    struct timeval now;
+    struct timespec until;
+    int done;
+    pthread_mutex_lock(&xgl_smp_mutex);
+    if ((xgl_smp_count || xgl_smp_running) && gettimeofday(&now, NULL) == 0) {
+        until.tv_sec = now.tv_sec;
+        until.tv_nsec = (now.tv_usec + 20000) * 1000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_nsec -= 1000000000L;
+            ++until.tv_sec;
+        }
+        pthread_cond_timedwait(&xgl_smp_idle, &xgl_smp_mutex, &until);
+    }
+    done = !xgl_smp_count && !xgl_smp_running;
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    return done;
+}
+
+/* What the worker does for XGL_SMPShare: its part of the indices. */
+static void xgl_smp_share_job(void *unused)
+{
+    int index;
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&xgl_smp_mutex);
+        index = xgl_smp_share.next < xgl_smp_share.count ? xgl_smp_share.next++ : -1;
+        pthread_mutex_unlock(&xgl_smp_mutex);
+        if (index < 0) return;
+        xgl_smp_share.function(xgl_smp_share.context, index, 1);
+    }
+}
+
+void XGL_SMPShare(void (*function)(void *context, int index, int second),
+                  void *context, int count)
+{
+    int index, helped;
+    if (!function || count <= 0) return;
+    pthread_mutex_lock(&xgl_smp_mutex);
+    xgl_smp_share.function = function;
+    xgl_smp_share.context = context;
+    xgl_smp_share.count = count;
+    xgl_smp_share.next = 0;
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    helped = count > 1 && XGL_SMPSubmit(xgl_smp_share_job, &xgl_smp_share);
+    for (;;) {
+        pthread_mutex_lock(&xgl_smp_mutex);
+        index = xgl_smp_share.next < xgl_smp_share.count ? xgl_smp_share.next++ : -1;
+        pthread_mutex_unlock(&xgl_smp_mutex);
+        if (index < 0) break;
+        function(context, index, 0);
+    }
+    /* The worker may still be in a call, or not have begun: it finds
+     * nothing left then, and is done at once. A call can be long, a large
+     * texture examined, and sound is serviced while this thread waits. */
+    if (helped) {
+        while (!xgl_smp_wait_briefly()) XGL_AudioUpdate();
+        XGL_SMPWait();
+    }
+    pthread_mutex_lock(&xgl_smp_mutex);
+    xgl_smp_share.count = xgl_smp_share.next = 0;
+    pthread_mutex_unlock(&xgl_smp_mutex);
+}
+
+int XGL_SMPBackgroundSubmit(void (*function)(void *), void *argument)
+{
+    int tail, accepted;
+    if (!xgl_smp_active || !function || !argument) return 0;
+    pthread_mutex_lock(&xgl_smp_mutex);
+    accepted = xgl_smp_background_count + xgl_smp_background_running + xgl_smp_finished_count <
+               XGL_SMP_BACKGROUND;
+    if (accepted) {
+        tail = (xgl_smp_background_head + xgl_smp_background_count) % XGL_SMP_BACKGROUND;
+        xgl_smp_background[tail].function = function;
+        xgl_smp_background[tail].argument = argument;
+        xgl_smp_background[tail].profile = XGL_ProfileDetailEnabled();
+        ++xgl_smp_background_count;
+        pthread_cond_signal(&xgl_smp_work);
+    }
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    return accepted;
+}
+
+void *XGL_SMPBackgroundFinished(void)
+{
+    void *argument;
+    unsigned long jobs;
+    double seconds;
+    argument = NULL;
+    pthread_mutex_lock(&xgl_smp_mutex);
+    if (xgl_smp_finished_count) {
+        argument = xgl_smp_finished[xgl_smp_finished_head];
+        xgl_smp_finished_head = (xgl_smp_finished_head + 1) % XGL_SMP_BACKGROUND;
+        --xgl_smp_finished_count;
+    }
+    jobs = xgl_smp_background_jobs;
+    seconds = xgl_smp_background_seconds;
+    xgl_smp_background_jobs = 0;
+    xgl_smp_background_seconds = 0;
+    pthread_mutex_unlock(&xgl_smp_mutex);
+    if (jobs) XGL_ProfileSMPBackground(jobs, seconds);
+    return argument;
+}
+
+void XGL_SMPBackgroundStop(void)
+{
+    pthread_mutex_lock(&xgl_smp_mutex);
+    xgl_smp_background_count = 0;
+    while (xgl_smp_background_running)
+        pthread_cond_wait(&xgl_smp_background_idle, &xgl_smp_mutex);
+    xgl_smp_finished_count = 0;
+    xgl_smp_background_jobs = 0;
+    xgl_smp_background_seconds = 0;
+    pthread_mutex_unlock(&xgl_smp_mutex);
+}
+
+void XGL_SMPLock(void)
+{
+    pthread_mutex_lock(&xgl_smp_users);
+}
+
+void XGL_SMPUnlock(void)
+{
+    pthread_mutex_unlock(&xgl_smp_users);
 }

@@ -243,6 +243,9 @@ void R_NewMap (void)
     for (i = 0; i <= cl.worldmodel->numleafs; ++i) cl.worldmodel->leafs[i].efrags = NULL;
     r_viewleaf = r_oldviewleaf = NULL;
     R_ClearParticles();
+    /* The worker shares in what follows, if there is to be one: the first
+     * map may load before the screen has taken the setting up. */
+    XGL_SMPPrepare();
     XGL_WorldNewMap();
     XGL_AliasNewMap();
 }

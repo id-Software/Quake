@@ -14,7 +14,13 @@ at whole and fractional coordinates and for sizes that are not powers of
 two.
 The SMP tests use a real POSIX worker with controlled CPU counts and startup
 failures to check mode selection, queuing, reclaiming of unstarted jobs,
-draining, and shutdown. The world and entity tests also cover drawing order
+draining, and shutdown; that jobs no frame waits for run after a frame's
+own, finish in the order given, are collected once each and can be taken
+back; that work shared out is done once, by the two threads between them,
+with sound serviced while the caller waits; that the lock the two threads
+share keeps each out while the other has it, with or without a worker; and
+that a worker counts as having a processor of its own only where a second
+is known to be online. The world and entity tests also cover drawing order
 by native state, map-load mesh building, the per-frame build limit, detail
 eviction and the identity record that lets model caches skip comparisons;
 detail placed by contrast and by apparent size; and geometry submitted with
@@ -121,6 +127,30 @@ by hand, then a wall whose panel climbs in tone drawn in flat pieces and
 again with runs, the same triangles, every corner within two levels of the
 texture in all four repeats, another frame of the texture with runs of its
 own, and a strip the width of the wall left in its one color.
+The world tests also build walls with a stand-in for the worker, which runs
+what it was given when the test says: between two frames, or in the middle
+of one, when the walls have been ranked and are about to be drawn. A mesh
+it builds must be the mesh the main thread builds, vertex for vertex,
+ordinary and cut along shapes. A wall waits with the mesh it has, is drawn
+after the others, and has its new mesh in the frame that asked when the
+worker was quick and in the next when it was not: within what is left of
+the frame's allowance, the highest in rank first, whether the frame draws
+its walls in one pass or in two. The places are bounded, some kept for
+boxes and only so many open to faces outside the view. What was built for
+a face that now wants the other kind of mesh, or none, or whose cache has
+gone, is thrown away and its memory freed. Another map, a changed setting
+and a texture loaded again each stop the building first. The scratch space
+is never used by both threads: the stand-in scribbles over it whenever the
+lock changes hands, and requires the lock to be free when building is
+stopped. With one processor the main thread builds as before, and a worker
+forced on is given no mesh.
+The shape tests examine textures with the worker's own copy of the
+examination, alone and turn about with the other, and require the same
+divisions; whatever frees a division must first have stopped the building,
+while the division is still whole. The fit tests make two fits at once on
+two threads and require each to be what it is alone, and the entity tests
+that the fits of a loading map are put down, made together as work the
+worker may share, and kept in the order they were put down.
 The screen tests cover when an unchanged status bar is left in place, and
 the UI tests that every picture name draws what it did before with
 `xgl_hudpieces` off, and that with it on a picture is drawn from its pixels:
@@ -199,6 +229,30 @@ The single-SM61 should report single-threaded rendering.
 
 To locate a timing difference, repeat both commands with `+xgl_profile 2`
 and separate log filenames. Use the unprofiled runs for the FPS comparison.
+With the worker, the detail report has a line `SMP mesh building` that
+says how many wall meshes it built per frame and how long it took over
+them; with `+xgl_smp 0` the same building is in the main thread's
+`mesh builds` time.
+
+The worker also shares the loading of a map. Each log has the two lines
+that say how long that took, `XGL: wall textures examined for shapes:` and
+`XGL: model colors fitted to skins:`, for each map that had any to examine
+or to fit; compare them between the two runs of the same demo:
+
+```sh
+egrep "examined for shapes|fitted to skins" demo1-serial.log demo1-smp.log
+```
+
+To see what the worker does for the walls, walk the same way through a
+map with each setting and watch walls with clear shapes, such as the
+panels and lights of `e1m1`, as they come into view: with the worker they
+should be cut along their shapes as they appear, or a frame later, where
+one processor fills them in over several frames.
+
+```sh
+./xglquake -winsize 640 480 +xgl_smp 0 +map e1m1
+./xglquake -winsize 640 480 +xgl_smp 1 +map e1m1
+```
 The profiled single-CPU run of 19 November 2026, made before the changes
 that [Measured on the Sun ZX](hardware.md) led to, recorded 969 frames in
 77.3 seconds (12.5 FPS). Dual-SM61 speedup and the 15 FPS target still
