@@ -67,6 +67,7 @@ static void test_disabled(void)
     XGL_ProfileCount(XGL_PROFILE_NATIVE_CACHED_VERTICES, 999);
     assert(!XGL_ProfileDetailEnabled());
     XGL_ProfileSMPWork(8, .2);
+    XGL_ProfileSMPBackground(8, .2);
     XGL_ProfileAdd(XGL_PROFILE_SMP_WAIT, 0);
     XGL_ProfileEndFrame();
     assert(start == 0 && clock_calls == 0 && print_calls == 0);
@@ -89,6 +90,7 @@ static void test_detail_levels(void)
     XGL_ProfileCount(XGL_PROFILE_WORLD_ANIMATED_SAMPLES, 99);
     assert(!XGL_ProfileDetailEnabled());
     XGL_ProfileSMPWork(8, .2);
+    XGL_ProfileSMPBackground(8, .2);
     assert(clock_calls == calls);
     XGL_ProfileCount(XGL_PROFILE_TRIANGLES, 999);
     clock_time = 100.5; XGL_ProfileEndFrame();
@@ -100,6 +102,11 @@ static void test_detail_levels(void)
     clock_time = 101; XGL_ProfileBeginFrame();
     assert(XGL_ProfileDetailEnabled());
     XGL_ProfileSMPWork(3, .014);
+    /* The meshes the worker built outside the frames' own time: three in
+     * six thousandths of a second, reported in this frame. */
+    calls = clock_calls;
+    XGL_ProfileSMPBackground(3, .006);
+    assert(clock_calls == calls);
     start = XGL_ProfileDetailNow();
     clock_time += .004; XGL_ProfileAdd(XGL_PROFILE_SMP_PREPASS, start);
     start = XGL_ProfileDetailNow();
@@ -149,6 +156,9 @@ static void test_detail_levels(void)
     XGL_ProfileCount(XGL_PROFILE_ALIAS_COLOR_HITS, 1);
     XGL_ProfileCount(XGL_PROFILE_ALIAS_POINTS, 300);
     XGL_ProfileCount(XGL_PROFILE_TEXT_CALLS, 2);
+    /* Two more, timed by a clock that went backwards: counted, and their
+     * time left out. */
+    XGL_ProfileSMPBackground(2, -1.0);
     clock_time = 102.2; XGL_ProfileEndFrame();
     assert(print_calls == 2);
     assert(strstr(output, "2 frames; gfx 550.00"));
@@ -164,6 +174,10 @@ static void test_detail_levels(void)
                           "points placed 400.0\n"));
     assert(strstr(output, "SMP alias preparation: 1.5 jobs/frame; main prepass 2.00 worker 7.00 main wait 1.00 ms/frame"));
     assert(strstr(output, "0.5 more jobs/frame run by main while joining\n"));
+    /* They are no part of the models' preparation above, in number or in
+     * time, and have a line of their own. */
+    assert(strstr(output, "  SMP mesh building: 2.50 meshes/frame built by the worker in 3.00 ms/frame, "
+                          "outside every frame's own time\n"));
     assert(strstr(output, "vertices built 51.0 recolored 0.0 animated 0.0; detail meshes evicted 2.5; "
                           "faces outside the view, not drawn 95.0\n"));
     assert(strstr(output, "  world detail per frame: faces 3.5 triangles 150.0, "
