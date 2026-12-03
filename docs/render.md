@@ -884,7 +884,11 @@ left it finer than its distance asked for a while. That is the slightly
 larger error in `demo3`, and the price of it is a wall drawn with the
 triangles its distance pays for and no more.
 
-What a mesh costs the SM61 has not been measured. On the development host
+What a mesh costs the SM61 was not measured when this was written; with
+0.1.23 on two SM61s the worker took about 1.5 milliseconds a mesh (2.4 ms a
+frame for 1.6 meshes a frame in `demo1`; see
+[test.md](test.md#measured-with-two-processors-xglquake-0123)), a little
+over the guess that follows. On the development host
 one takes 9 to 16 microseconds; if the SM61 is the 55 to 80 times slower
 that other work suggests, that is 0.5 to 1.3 milliseconds a mesh. By that
 guess the main thread is spared 1.2 to 3 milliseconds a frame on the walks

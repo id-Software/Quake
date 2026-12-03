@@ -3,7 +3,8 @@
 ## Sun ZX
 
 These figures come from [xglbench](../xglbench/README.md) runs in November
-2026 on the project's test machine: a SPARCstation 10 with one 60 MHz SM61,
+2026 on the project's test machine as it then was: a SPARCstation 10 with one 60 MHz SM61
+(a second was added on 3 December 2026, after these runs),
 Solaris 2.6, XGL 3.3 and a Sun ZX (reported by XGL as `Sun:LEO`), in a 320x240
 window unless stated. They are measurements of that one machine, not
 specifications. The renderer's design follows from them, as noted under each.

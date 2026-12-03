@@ -259,8 +259,9 @@ that [Measured on the Sun ZX](hardware.md) led to, recorded 969 frames in
 
 ### Measured with two processors: XGLQuake 0.1.23
 
-Runs of 3 December 2026 on the dual-processor ZX machine (`Sun:LEO`, two
-CPUs online), with the commands above: `demo1` (map `e1m3`), 320×240,
+Runs of 3 December 2026 on the project's test machine, the SPARCstation 10
+with the Sun ZX (`Sun:LEO`), after a second 60 MHz SM61 was added to it for
+these tests (two CPUs online), with the commands above: `demo1` (map `e1m3`), 320×240,
 registered game data, one run of each mode. These figures are for version
 0.1.23; later versions may differ.
 
@@ -291,4 +292,7 @@ What these do not show:
 - Whether walls coming into view are cut along their shapes sooner is a
   matter for the eye, with the `e1m1` walk above. It has not been reported
   yet.
-- The single-processor machine was not run with this version.
+- The machine was not run with one SM61 with this version. `xgl_smp 0`
+  uses one of the two processors for the game; the other still takes the
+  system's own work, so a machine with one processor may be slower than
+  the `xgl_smp 0` column.
