@@ -121,11 +121,6 @@ static cvar_t xgl_maxlights = {"xgl_maxlights", "4", true, false, 0, NULL};
  * third to the floor beneath it, for a frame or two, and went unnoticed. */
 static cvar_t xgl_lightfalloff = {"xgl_lightfalloff", "2", false, false, 0, NULL};
 static cvar_t xgl_lightrange = {"xgl_lightrange", "4", false, false, 0, NULL};
-/* 1: the main thread waits for the device to complete the scene before
- * anything is drawn over it, and to complete that before the buffer switch.
- * 0, with the switch on a thread of its own: it waits for neither, and the
- * order of the drawing is left to the device. See waits_skipped. */
-static cvar_t xgl_uiwait = {"xgl_uiwait", "1", false, false, 0, NULL};
 
 static void update_gamma(void);
 static void native_ready(void);
@@ -260,32 +255,6 @@ static void complete_scene(void)
     native_check();
 }
 
-/* Whether this frame leaves the device to complete its work in its own
- * time. Each wait holds the main thread for as long as the device needs;
- * without them that time passes on the switch thread, whose call cannot
- * return before the device has drawn everything sent before it. */
-static int waits_skipped(void)
-{
-    return xb.frame && !xgl_uiwait.value && XGL_SMPSwitchActive();
-}
-
-/* What the scene context has been given is to be drawn before whatever the
- * other context is given next: by waiting for it, or, without waits, by
- * sending on what XGL may still hold. scene_pending 2: sent on, not waited
- * for. */
-static void settle_scene(void)
-{
-    if (!waits_skipped()) { complete_scene(); return; }
-    if (xb.scene && xb.scene_pending == 1 && !xb.fatal) {
-        native_ready();
-        xb.stage = "scene flush";
-        xgl_context_flush(xb.scene, XGL_FLUSH_BUFFERS);
-        native_check();
-        xb.scene_pending = 2;
-    }
-    native_check();
-}
-
 static void submit_ui_quads(void)
 {
     Xgl_facet_list *facets;
@@ -379,25 +348,19 @@ static int ui_text_overlaps(float left, float top, float right, float bottom)
     return 0;
 }
 
-/* wait 0: what was queued is sent to the device and not waited for. */
-static void ui_flush(int wait)
+void XGL_UIFlush(void)
 {
     double start;
     submit_ui_text();
     submit_ui_quads();
     if (xb.ui && xb.ui_pending && !xb.fatal) {
         native_ready();
-        if (wait) {
-            xb.stage = "UI completion";
-            XGL_AudioUpdate();
-            start = XGL_ProfileNow();
-            xgl_context_flush(xb.ui, XGL_FLUSH_SYNCHRONIZE);
-            XGL_ProfileAdd(XGL_PROFILE_SYNC, start);
-            XGL_ProfileCount(XGL_PROFILE_WAIT_CALLS, 1);
-        } else {
-            xb.stage = "UI flush";
-            xgl_context_flush(xb.ui, XGL_FLUSH_BUFFERS);
-        }
+        xb.stage = "UI completion";
+        XGL_AudioUpdate();
+        start = XGL_ProfileNow();
+        xgl_context_flush(xb.ui, XGL_FLUSH_SYNCHRONIZE);
+        XGL_ProfileAdd(XGL_PROFILE_SYNC, start);
+        XGL_ProfileCount(XGL_PROFILE_WAIT_CALLS, 1);
         native_check();
         xb.ui_pending = 0;
         XGL_AudioUpdate();
@@ -405,11 +368,6 @@ static void ui_flush(int wait)
     native_check();
     xb.ui_glyph_count = xb.ui_quad_count = xb.ui_quad_first = 0;
     xb.ui_text_used = xb.ui_run_first = 0;
-}
-
-void XGL_UIFlush(void)
-{
-    ui_flush(!waits_skipped());
 }
 
 static void set_transparency(float opacity, int zwrite)
@@ -965,7 +923,7 @@ void XGL_BeginFrame(void)
     /* Whatever a frame that never ended left behind. A frame that did end
      * left nothing, and none of these then makes a native call. */
     xb.frame_begin = xb.scene_begin = 0;
-    XGL_Flush(); ui_flush(1); complete_scene();
+    XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.frame = 1; xb.scene_active = 0; xb.ui_active = 0; xb.overlay_3d = 0;
     xb.console_lines = 0;
     /* Rows are only left alone when a screen row is a device row. */
@@ -1055,7 +1013,7 @@ void XGL_BeginScene(void)
 
 void XGL_EndScene(void)
 {
-    XGL_Flush(); settle_scene();
+    XGL_Flush(); complete_scene();
     xb.scene_active = 0;
 }
 
@@ -1064,7 +1022,7 @@ static void begin_ui(void)
     if (!xb.frame) return;
     native_ready();
     if (xb.scene_active) XGL_EndScene();
-    if (!xb.ui_active) { settle_scene(); xb.ui_active = 1; }
+    if (!xb.ui_active) { complete_scene(); xb.ui_active = 1; }
 }
 
 static void text_spacing(float spacing)
@@ -1353,7 +1311,7 @@ void XGL_UIFillRGB(float x, float y, float width, float height, const float rgb[
         XGL_ProfileCount(XGL_PROFILE_POLYGON_CALLS, 1);
         xb.scene_pending = 1;
         native_check();
-        settle_scene();
+        complete_scene();
     }
     native_check();
 }
@@ -1373,7 +1331,7 @@ void XGL_EndFrame(void)
     double start;
     if (!xb.frame) return;
     native_ready();
-    XGL_Flush(); XGL_UIFlush(); settle_scene();
+    XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.stage = "buffer switch state";
     xgl_object_set(xb.scene, XGL_CTX_NEW_FRAME_ACTION, XGL_CTX_NEW_FRAME_SWITCH_BUFFER, 0);
     native_check();
@@ -1405,7 +1363,7 @@ int XGL_ReadScreen(byte *rgb, int width, int height)
     int x, y, obscured;
     if (!xb.system || !rgb || width <= 0 || height <= 0 || xb.errors) return 0;
     native_ready();
-    XGL_Flush(); ui_flush(1); complete_scene();
+    XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.stage = "screenshot source";
     xgl_object_set(xb.raster, XGL_RAS_SOURCE_BUFFER,
                    xb.frame ? XGL_BUFFER_SEL_DRAW : XGL_BUFFER_SEL_DISPLAY, 0);
@@ -1435,7 +1393,7 @@ void XGLB_Resize(int width, int height)
 {
     if (!xb.system || width < 1 || height < 1) return;
     native_ready();
-    XGL_Flush(); ui_flush(1); complete_scene();
+    XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.width = width; xb.height = height;
     /* The buffers' contents are gone and the device viewport is another. */
     xb.keep_request = xb.kept_rows = xb.keep_streak = xb.viewport_state = 0;
@@ -1478,7 +1436,6 @@ void XGLB_Init(Display *display, Window window, int width, int height)
     xb.stage = "native initialization";
     Cvar_RegisterVariable(&xgl_ambient); Cvar_RegisterVariable(&xgl_maxlights);
     Cvar_RegisterVariable(&xgl_lightfalloff); Cvar_RegisterVariable(&xgl_lightrange);
-    Cvar_RegisterVariable(&xgl_uiwait);
     xb.system = xgl_open((Xgl_attribute)NULL);
     if (!xb.system) Sys_Error("xgl_open failed");
     xgl_object_set(xb.system, XGL_SYS_ST_ERROR_NOTIFICATION_FUNCTION, native_error,
