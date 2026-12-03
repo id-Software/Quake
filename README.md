@@ -98,34 +98,24 @@ than leaving it out.
 
 ### Common options
 
+Most useful first. Everything else is in the
+[full settings table](docs/render.md#renderer-settings).
+
 | Command-line option | Purpose |
 | --- | --- |
-| `-winsize 640 480` | Set the window size. |
-| `+_snd_mixahead 0.3` | Buffer 0.3 seconds of audio; see [audio](#solaris-audio-and-hardware-interfaces). |
-| `+xgl_alias_subdivide 0` | Keep original model triangles without extra subdivision. |
-| `+xgl_weapon_subdivide 0` | Keep the original triangles of the weapon in hand, as `low` and `ultralow` do. By default they are divided in four, for more of its skin's detail at 162 to 570 triangles a frame by the weapon; 2 divides them again, as `ultra` does. |
-| `+xgl_flame_subdivide 1` | Let the flames of torches be divided as other models are, once every other model in view has had its share of the allowance; 2 lets them be divided twice. By default, and below `high`, flames keep their original triangles. |
-| `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
-| `+xgl_alias_fit 0` | Color each corner of a model's triangles from the one skin texel it lands on. By default the corners have the colors that fit the skin best, worked out as a map loads; see [model colors](docs/render.md#model-colors). |
-| `+xgl_smp off` | Do everything on one thread. The default, `auto`, detects multiple CPUs and uses a helper thread to prepare models, share the loading of a map and build wall meshes; `on` requests the helper. 0, 1 and -1 mean off, on and auto, but a command line cannot carry -1: an option ends at a minus sign. |
-| `+xgl_swapthread 0` | Make the buffer switch that ends a frame on the main thread. By default a thread of its own makes it, so that the next frame's computing overlaps the wait for the retrace. |
-| `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
-| `+xgl_detailerror 16` | Set how much a texture or shadow must differ before it is given more triangles; larger is coarser. |
-| `+xgl_detaildensity 160` | Set how many triangles a face may have for its apparent size; 0 gives every face the same limit. |
+| `-winsize 640 480` | Set the window size. Smaller is faster. |
+| `+_snd_mixahead 0.3` | Buffer 0.3 seconds of audio, which low frame rates need; see [audio](#solaris-audio-and-hardware-interfaces). |
+| `+xgl_quality low` | Set all the detail settings together; see [quality](#quality). |
+| `+xgl_detailtris 3072` | Set the allowance of detailed wall triangles a frame (3072 is the default). Larger shows more of the textures and costs frame rate. |
+| `+xgl_alias_subdivide 0` | Keep the original triangles of models. By default near models are divided once; 2 divides them twice. |
+| `+xgl_weapon_subdivide 0` | The same for the weapon in hand, which has its own setting. |
 | `+xgl_shapes 0` | Draw every wall as a smooth mesh. By default walls whose textures have clear shapes are cut along them; see [texture shapes](docs/render.md#texture-shapes). |
-| `+xgl_shapeworth 1 +xgl_shapedensity 1 +xgl_shapereach 1` | Cut such walls only as finely and as far off as the other detail settings allow, as `low` and `ultralow` do. From `medium` up a cut is made for half the gain (`.5`), a wall has twice the pieces for its distance (`2`) and is cut a quarter beyond the detail range (`1.25`), for more wall triangles. |
-| `+xgl_shapeshade 0` | Draw each piece of a cut wall in one flat color. By default its color runs across it as that part of the texture does, at no cost in triangles. |
-| `+xgl_shapegrain 0` | Judge which textures have shapes with their grain counted in full, as before 0.1.18. From `medium` up, stone blocks, planks and plated metal are also judged with the grain left out (`.6`, and `.75` and `.85` at `high` and `ultra`) and more walls are cut along shapes, for more wall triangles: at the default mostly in `e1m6`. |
-| `+xgl_keepbar 0` | Clear and redraw the status bar every frame. By default an unchanged bar is left in place in small windows. |
-| `+xgl_profile 0` | Disable profiling for FPS measurements. Use 1 for summary timings or 2 for detail. |
+| `+xgl_smp off` | Do without the helper thread on a machine with two or more processors; see [SMP](#smp). |
+| `+xgl_profile 0` | No profiling, for measuring FPS. 1 prints summary timings, 2 detail. |
 
-More detail draws more triangles and costs frame rate: a larger
-`xgl_detailtris`, `xgl_alias_subdivide` or `xgl_weapon_subdivide` adds detail, and so does a
-*smaller* `xgl_detailerror`, `xgl_detailedge` or `xgl_subdivide`. The detail
-allowance is not a cap on all drawn triangles. See
-[world detail](docs/render.md#world-detail) for how triangles are placed and
-the [full settings table](docs/render.md#renderer-settings) for defaults and
-other controls.
+More detail draws more triangles and costs frame rate. The detail allowance
+is not a cap on all drawn triangles; see
+[world detail](docs/render.md#world-detail) for how triangles are placed.
 
 ### Measure performance
 
