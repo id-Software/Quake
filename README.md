@@ -172,8 +172,8 @@ below, with up to 8 MiB more for a moment while a map loads. RAM in use is
 less than that until the caches fill, and Quake's heap takes RAM only as it
 is used. The address space is larger because it also counts the XGL and X
 libraries and whatever the ZX maps into the process; how that 95 MiB divides
-has not been examined. The game has not been run in less than the test
-machine's 128 MB.
+has not been examined. The game has not been regularly tested with less than
+the current test machine's 512 MB of memory.
 
 | What | At most |
 | --- | ---: |
