@@ -239,9 +239,11 @@ Apart from that helper, and on any number of processors, the buffer switch
 that ends each frame is made on a thread of its own since XGLQuake 0.1.26:
 the switch waits for the display's next retrace, and the main thread now
 starts on the next frame meanwhile. `+xgl_swapthread 0` puts the switch back
-on the main thread; the setting is saved in `config.cfg`. The gain in the
-game has not been measured yet; see
-[testing](docs/test.md#compare-the-buffer-switch-on-and-off-its-own-thread).
+on the main thread; the setting is saved in `config.cfg`. Measured with
+XGLQuake 0.1.26 on the SS10 with two SM61s and the ZX, `demo1` at 320x240:
+20.7 FPS with the switch on the main thread, 23.1 FPS with the thread, about
+12% more. See
+[testing](docs/test.md#measured-xglquake-0126).
 
 ## More documentation
 

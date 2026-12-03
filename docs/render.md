@@ -891,6 +891,9 @@ The mode is reported in one `XGL buffer switch:` line.
 
 The xglbench case `probe/swap/thread` is the measurement this rests on; see
 [measured on the Sun ZX](hardware.md#the-buffer-switch-from-a-second-thread).
+In the game, with XGLQuake 0.1.26 and two SM61s, `demo1` at 320x240 went
+from 20.7 to 23.1 FPS: 5.0 ms a frame
+([testing](test.md#measured-xglquake-0126)).
 
 Replayed off the machine with the default settings, on walks through three
 maps and on the three demos. How many meshes the worker of a dual SM61

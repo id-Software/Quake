@@ -236,6 +236,24 @@ The game saves `xgl_swapthread` in `config.cfg`. After a run with
 `+xgl_swapthread 0`, give `+xgl_swapthread 1` once, or enter
 `xgl_swapthread 1` at the console, to have the default back.
 
+### Measured: XGLQuake 0.1.26
+
+Runs of 3 December 2026 on the SPARCstation 10 with two 60 MHz SM61s and the
+ZX, with the two commands above (`demo1`, 320x240, unprofiled):
+
+| | `xgl_swapthread 0` | `xgl_swapthread 1` |
+| --- | ---: | ---: |
+| `timedemo demo1` | 20.7 FPS | 23.1 FPS |
+| Average frame | 48.3 ms | 43.3 ms |
+
+- The thread gained 5.0 ms a frame, about 12%. The estimate made from the
+  0.1.23 profile was 4 to 5 ms.
+- Reported as working well on the screen; no fault was reported.
+- One run each. The `xgl_swapthread 0` figure is a little under the 21.1 FPS
+  measured with 0.1.23 and the same settings, which is within what one run
+  differs from another.
+- Not measured with one processor.
+
 ## Compare single-CPU and SMP rendering on the Sun ZX
 
 On the dual-processor machine, run the same executable from the directory
