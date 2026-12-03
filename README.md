@@ -164,10 +164,16 @@ on the Sun ZX, and how the renderer uses it, is in
 
 ### Memory limits
 
-XGLQuake uses **about 40 MiB at the most**, plus the XGL and X libraries and
-the window's buffers, and up to 8 MiB more for a moment while a map loads.
-This is the sum of the limits below, not a measurement of the running
-process, and it has not been run in less than the test machine's 128 MB.
+Measured during a game on the SPARCstation 10 with the ZX (one reading,
+3 December 2026): **about 28 MiB in RAM**, and 95 MiB of address space.
+
+The game's own storage is limited to **about 40 MiB**, the sum of the table
+below, with up to 8 MiB more for a moment while a map loads. RAM in use is
+less than that until the caches fill, and Quake's heap takes RAM only as it
+is used. The address space is larger because it also counts the XGL and X
+libraries and whatever the ZX maps into the process; how that 95 MiB divides
+has not been examined. The game has not been run in less than the test
+machine's 128 MB.
 
 | What | At most |
 | --- | ---: |
@@ -188,8 +194,8 @@ game stops with an error rather than drop textures silently. The smaller
 items are listed under
 [memory limits in detail](docs/render.md#memory-limits-in-detail).
 
-To see what the running game actually uses on Solaris, in kilobytes (total
-and in RAM):
+To see what the running game uses on Solaris, in kilobytes (address space,
+then RAM); the reading above was 97756 and 28972:
 
 ```sh
 /usr/bin/ps -e -o vsz,rss,comm | grep xglquake
