@@ -11,7 +11,7 @@ kbutton_t in_mlook, in_strafe;
 cvar_t sensitivity, lookstrafe, m_pitch, m_yaw, m_forward, m_side;
 
 static int display_token;
-static XEvent queue[128];
+static XEvent queue[512];
 static int queue_count, queue_read;
 static KeySym symbols[256];
 static struct { int key, down; } keys[256];
@@ -19,9 +19,14 @@ static int key_count_test, held_forward, held_attack, held_shift;
 static int grabs, ungrabs, warps, flushes, grab_result, key_clears;
 static int pitch_stops, resize_calls, requested_width, requested_height;
 static int backend_resizes, status_redraws, console_resizes;
+/* The buffer switch thread as the window code sees it. No Xlib call may be
+ * made while it is busy. */
+static int switch_busy_test, switch_finishes;
+int XGLB_SwitchBusy(void) { return switch_busy_test; }
+void XGLB_SwitchFinish(void) { ++switch_finishes; switch_busy_test=0; }
 
 KeySym XLookupKeysym(XKeyEvent *event, int index)
-{
+{ assert(!switch_busy_test);
     assert(index==0 && event->keycode<256);
     return symbols[event->keycode];
 }
@@ -46,18 +51,18 @@ int XLookupString(XKeyEvent *event, char *text, int size, KeySym *symbol,
 }
 
 int XPending(Display *display)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display);
     return queue_count-queue_read;
 }
 int XNextEvent(Display *display, XEvent *event)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && queue_read<queue_count);
     *event=queue[queue_read++];
     return 0;
 }
 int XPeekEvent(Display *display, XEvent *event)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && queue_read<queue_count);
     *event=queue[queue_read];
     return 0;
@@ -65,7 +70,7 @@ int XPeekEvent(Display *display, XEvent *event)
 int XGrabPointer(Display *display, Window window, Bool owner,
                    unsigned int mask, int pointer_mode, int keyboard_mode,
                    Window confine, Cursor cursor, Time time)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && window==xgl_window && confine==xgl_window);
     assert(owner==True && (mask & PointerMotionMask));
     assert(pointer_mode==GrabModeAsync && keyboard_mode==GrabModeAsync);
@@ -74,7 +79,7 @@ int XGrabPointer(Display *display, Window window, Bool owner,
     return grab_result;
 }
 int XUngrabPointer(Display *display, Time time)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display);
     (void)time;
     ++ungrabs;
@@ -82,21 +87,21 @@ int XUngrabPointer(Display *display, Time time)
 }
 int XWarpPointer(Display *display, Window source, Window destination,
                   int sx, int sy, unsigned int sw, unsigned int sh, int x, int y)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && source==None && destination==xgl_window);
     assert(x==xgl_width/2 && y==xgl_height/2);
     (void)sx; (void)sy; (void)sw; (void)sh;
     ++warps;
     return 0;
 }
-int XFlush(Display *display) { assert(display==xgl_display); ++flushes; return 0; }
+int XFlush(Display *display) { assert(!switch_busy_test); assert(display==xgl_display); ++flushes; return 0; }
 int XSync(Display *display, Bool discard)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && !discard);
     return 0;
 }
 int XResizeWindow(Display *display, Window window, unsigned int width, unsigned int height)
-{
+{ assert(!switch_busy_test);
     assert(display==xgl_display && window==xgl_window);
     ++resize_calls;
     requested_width=(int)width;
@@ -134,7 +139,7 @@ void Sys_Quit(void) { assert(!"unexpected quit"); abort(); }
 static XEvent *event_slot(int type)
 {
     XEvent *event;
-    assert(queue_count<128);
+    assert(queue_count<512);
     event=&queue[queue_count++];
     memset(event,0,sizeof(*event));
     event->type=type;
@@ -183,6 +188,9 @@ static void reset_test(void)
     xgl_mouse=xgl_focused=1;
     xgl_grabbed=0;
     xgl_last_x=160; xgl_last_y=120;
+    xgl_read_x=160; xgl_read_y=120;
+    xgl_event_head=xgl_event_count=0;
+    switch_busy_test=switch_finishes=0;
     key_dest=key_game;
     in_strafe.state=in_mlook.state=0;
     noclip_anglehack=false;
@@ -355,12 +363,75 @@ static void test_resize_limits(void)
     assert(!grabs);
 }
 
+/* With the buffer switch on its own thread the backend reads X input just
+ * before it hands a switch over, and the game acts on it afterwards without
+ * touching Xlib while that thread is busy. */
+static void test_read_then_act(void)
+{
+    usercmd_t command;
+    int i;
+    reset_test();
+    IN_Commands();
+    /* Taking the pointer is an Xlib call: any switch is waited for first. */
+    assert(xgl_grabbed && warps==1 && switch_finishes==1);
+    switch_finishes=0;
+    key_event(KeyPress,21,0);
+    motion_event(170,115);
+    /* An autorepeat pair: the release is dropped where it is read. */
+    key_event(KeyRelease,22,0); key_event(KeyPress,22,0);
+    queue[queue_count-1].xkey.time=queue[queue_count-2].xkey.time;
+    XGL_ReadInput();
+    /* Read, the pointer put back, and nothing acted on. */
+    assert(queue_read==queue_count && key_count_test==0 && warps==2);
+    assert(xgl_mouse_x==0 && xgl_mouse_y==0);
+    /* What arrives while the switch thread is busy waits in the X queue. */
+    switch_busy_test=1;
+    motion_event(180,120);
+    Sys_SendKeyEvents();
+    assert(queue_read==queue_count-1 && switch_busy_test && !switch_finishes);
+    assert(key_count_test==2 && keys[0].key=='w' && keys[0].down);
+    assert(keys[1].key=='[' && keys[1].down);
+    assert(xgl_mouse_x==10 && xgl_mouse_y==-5);
+    /* The pointer was put back when that was read: the next movement is
+     * measured from the center. */
+    switch_busy_test=0;
+    Sys_SendKeyEvents();
+    assert(queue_read==queue_count && xgl_mouse_x==30 && xgl_mouse_y==-5 && warps==3);
+    memset(&command,0,sizeof(command));
+    IN_Move(&command);
+    /* A second call with nothing new reads and acts on nothing. */
+    Sys_SendKeyEvents();
+    assert(key_count_test==2 && warps==3 && xgl_mouse_x==0);
+    /* Giving the pointer back is an Xlib call: the switch is waited for. */
+    switch_busy_test=1;
+    key_dest=key_console;
+    Sys_SendKeyEvents();
+    assert(switch_finishes==1 && !switch_busy_test && ungrabs==1 && !xgl_grabbed);
+    /* More than the queue holds at once is all acted on in one call. */
+    key_count_test=0;
+    for(i=0;i<50;++i) { button_event(ButtonPress,1); button_event(ButtonRelease,1); }
+    Sys_SendKeyEvents();
+    assert(queue_read==queue_count && key_count_test==100);
+    /* While the thread is busy, only as much as was read. */
+    key_count_test=0;
+    for(i=0;i<50;++i) { button_event(ButtonPress,1); button_event(ButtonRelease,1); }
+    XGL_ReadInput();
+    assert(queue_count-queue_read==100-(XGL_EVENT_QUEUE-1));
+    switch_busy_test=1;
+    Sys_SendKeyEvents();
+    assert(key_count_test==XGL_EVENT_QUEUE-1 && switch_busy_test);
+    switch_busy_test=0;
+    Sys_SendKeyEvents();
+    assert(key_count_test==100 && queue_read==queue_count);
+}
+
 int main(void)
 {
     test_shift_identity();
     test_focus_and_grabs();
     test_buttons_and_motion();
     test_resize_limits();
+    test_read_then_act();
     puts("XGL input adapter tests passed (no X server)");
     return 0;
 }

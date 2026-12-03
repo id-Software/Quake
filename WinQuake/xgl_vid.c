@@ -43,6 +43,13 @@ static Atom xgl_delete;
 static Cursor xgl_cursor;
 static int xgl_width, xgl_height, xgl_focused, xgl_grabbed, xgl_mouse;
 static int xgl_last_x, xgl_last_y;
+/* X events read and not yet acted on, a key event's Quake key beside it, and
+ * where the pointer was when the last of them was read. */
+#define XGL_EVENT_QUEUE 64
+static XEvent xgl_events[XGL_EVENT_QUEUE];
+static int xgl_event_keys[XGL_EVENT_QUEUE];
+static int xgl_event_head, xgl_event_count;
+static int xgl_read_x, xgl_read_y;
 static float xgl_mouse_x, xgl_mouse_y, xgl_old_x, xgl_old_y;
 static cvar_t xgl_mouse_filter = {"m_filter", "0", true, false, 0, NULL};
 extern qboolean keydown[256];
@@ -104,12 +111,16 @@ void IN_ClearStates(void)
     xgl_mouse_x = xgl_mouse_y = xgl_old_x = xgl_old_y = 0;
 }
 
+/* Every Xlib call below, from the first frame on, is made while the buffer
+ * switch is not on its thread inside XGL (xgl_backend.h): the display
+ * connection is XGL's as well. */
 static void XGL_GrabMouse(void)
 {
     int wanted;
     if (!xgl_display || !xgl_window) return;
     wanted = xgl_mouse && xgl_focused && key_dest == key_game && !cl.paused;
     if (wanted == xgl_grabbed) return;
+    XGLB_SwitchFinish();
     IN_ClearStates();
     if (wanted) {
         if (XGrabPointer(xgl_display, xgl_window, True,
@@ -117,8 +128,8 @@ static void XGL_GrabMouse(void)
                 GrabModeAsync, GrabModeAsync, xgl_window, xgl_cursor,
                 CurrentTime) != GrabSuccess) return;
         xgl_grabbed = 1;
-        xgl_last_x = xgl_width / 2;
-        xgl_last_y = xgl_height / 2;
+        xgl_last_x = xgl_read_x = xgl_width / 2;
+        xgl_last_y = xgl_read_y = xgl_height / 2;
         XWarpPointer(xgl_display, None, xgl_window, 0, 0, 0, 0,
                      xgl_last_x, xgl_last_y);
     } else {
@@ -129,26 +140,75 @@ static void XGL_GrabMouse(void)
     XFlush(xgl_display);
 }
 
-void Sys_SendKeyEvents(void)
+/* Take in the X events that have arrived, without acting on them: this is
+ * the part that calls Xlib. Sys_SendKeyEvents acts on them, at once or, when
+ * the backend read them before a buffer switch, at the next frame's start.
+ * Keys are translated here, and the pointer is put back at the center of
+ * the window here: the entry of type 0 tells the other part that it was. */
+void XGL_ReadInput(void)
 {
     XEvent event, next;
-    int key, button, width, height;
     if (!xgl_display) return;
-    while (XPending(xgl_display)) {
+    if (xgl_event_head == xgl_event_count) xgl_event_head = xgl_event_count = 0;
+    while (xgl_event_count < XGL_EVENT_QUEUE - 1 && XPending(xgl_display)) {
         XNextEvent(xgl_display, &event);
+        xgl_event_keys[xgl_event_count] = 0;
         switch (event.type) {
         case KeyRelease:
             /* X11 autorepeat sends a release immediately followed by a press. */
             if (XPending(xgl_display)) {
                 XPeekEvent(xgl_display, &next);
                 if (next.type == KeyPress && next.xkey.time == event.xkey.time &&
-                    next.xkey.keycode == event.xkey.keycode) break;
+                    next.xkey.keycode == event.xkey.keycode) continue;
             }
-            key = XGL_Key(&event.xkey);
+            xgl_event_keys[xgl_event_count] = XGL_Key(&event.xkey);
+            break;
+        case KeyPress:
+            xgl_event_keys[xgl_event_count] = XGL_Key(&event.xkey);
+            break;
+        case MotionNotify:
+            xgl_read_x = event.xmotion.x;
+            xgl_read_y = event.xmotion.y;
+            break;
+        default: break;
+        }
+        xgl_events[xgl_event_count++] = event;
+    }
+    if (xgl_grabbed && xgl_window &&
+        (xgl_read_x != xgl_width / 2 || xgl_read_y != xgl_height / 2)) {
+        xgl_read_x = xgl_width / 2; xgl_read_y = xgl_height / 2;
+        XWarpPointer(xgl_display, None, xgl_window, 0, 0, 0, 0, xgl_read_x, xgl_read_y);
+        XFlush(xgl_display);
+        xgl_event_keys[xgl_event_count] = 0;
+        xgl_events[xgl_event_count++].type = 0;
+    }
+}
+
+void Sys_SendKeyEvents(void)
+{
+    XEvent event;
+    int key, button, width, height, more;
+    if (!xgl_display) return;
+  do {
+    /* While the switch thread is inside XGL, what the backend read before
+     * it handed the switch over is all there is. Otherwise everything that
+     * has arrived is read, a queue's worth at a time. */
+    more = !XGLB_SwitchBusy();
+    if (more) {
+        XGL_ReadInput();
+        more = xgl_event_count >= XGL_EVENT_QUEUE - 1;
+    }
+    while (xgl_event_head < xgl_event_count) {
+        key = xgl_event_keys[xgl_event_head];
+        event = xgl_events[xgl_event_head++];
+        switch (event.type) {
+        case 0:
+            xgl_last_x = xgl_width / 2; xgl_last_y = xgl_height / 2;
+            break;
+        case KeyRelease:
             if (key) Key_Event(key, false);
             break;
         case KeyPress:
-            key = XGL_Key(&event.xkey);
             if (key) Key_Event(key, true);
             break;
         case ButtonPress: case ButtonRelease:
@@ -189,6 +249,7 @@ void Sys_SendKeyEvents(void)
             if (width < 320 || height < 200 || width > 4096 || height > 4096) {
                 width = width < 320 ? 320 : (width > 4096 ? 4096 : width);
                 height = height < 200 ? 200 : (height > 4096 ? 4096 : height);
+                XGLB_SwitchFinish();
                 XResizeWindow(xgl_display, xgl_window, width, height);
                 XSync(xgl_display, False);
             }
@@ -218,12 +279,8 @@ void Sys_SendKeyEvents(void)
         default: break;
         }
     }
+  } while (more);
     XGL_GrabMouse();
-    if (xgl_grabbed && (xgl_last_x != xgl_width / 2 || xgl_last_y != xgl_height / 2)) {
-        xgl_last_x = xgl_width / 2; xgl_last_y = xgl_height / 2;
-        XWarpPointer(xgl_display, None, xgl_window, 0, 0, 0, 0, xgl_last_x, xgl_last_y);
-        XFlush(xgl_display);
-    }
 }
 
 void IN_Init(void)
@@ -316,6 +373,7 @@ static void XGL_VideoMenuKey(int key)
     else if (key == K_UPARROW) xgl_menu_mode = (xgl_menu_mode + 3) % 4;
     else if (key == K_DOWNARROW) xgl_menu_mode = (xgl_menu_mode + 1) % 4;
     else if (key == K_ENTER && xgl_display) {
+        XGLB_SwitchFinish();
         XResizeWindow(xgl_display, xgl_window,
                        xgl_modes[xgl_menu_mode][0], xgl_modes[xgl_menu_mode][1]);
         XFlush(xgl_display);

@@ -72,4 +72,16 @@ void XGL_SMPBackgroundStop(void);
 void XGL_SMPLock(void);
 void XGL_SMPUnlock(void);
 
+/* The buffer switch thread, which exists while xgl_swapthread is set, on any
+ * number of processors, and has nothing to do with the worker above. Switch
+ * hands it one call and returns at once, or returns zero if there is no such
+ * thread or it is busy: the caller then makes the call itself. Until Busy
+ * returns zero or Wait returns, the function is running on that thread, and
+ * the main thread must leave alone whatever the function uses. Stopping the
+ * thread, by the setting or by Shutdown, waits for the call in progress. */
+int XGL_SMPSwitchActive(void);
+int XGL_SMPSwitch(void (*function)(void));
+int XGL_SMPSwitchBusy(void);
+void XGL_SMPSwitchWait(void);
+
 #endif

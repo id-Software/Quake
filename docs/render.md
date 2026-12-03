@@ -87,6 +87,7 @@ what limits `ultra`.
 | `xgl_hudpieces` | 16 | Rectangles of color a status-bar picture is drawn in, besides those its outline takes; 0 draws labelled stand-ins instead. |
 | `xgl_keepbar` | -1 | Leave an unchanged status bar in place instead of clearing and redrawing it: -1 in small windows only, 0 never, 1 whenever possible. |
 | `xgl_smp` | -1 | Worker thread on a second processor, which prepares models, shares the work of loading a map and builds wall meshes: -1 or `auto` automatic, 0 or `off`, 1 or `on`. See [multiprocessor rendering](#multiprocessor-rendering). |
+| `xgl_swapthread` | 1 | Make the buffer switch on a thread of its own, so that the next frame's computing overlaps the wait for the retrace; 0 makes it on the main thread, as before 0.1.26. See [the buffer switch thread](#the-buffer-switch-thread). |
 | `xgl_profile` | 0 | 1 reports graphics timings and native call counts; 2 adds preparation and cache detail. Output goes to the terminal once per second. |
 | `_snd_mixahead` | 0.3 | Audio lookahead in seconds for XGL; an existing archived value overrides this default. |
 | `r_wateralpha` | 1 | Water opacity; values below 1 request native blending. |
@@ -769,11 +770,12 @@ is first drawn, and reported in one `XGL SMP:` line: a value saved in
 `config.cfg` that the command line overrides is neither acted on nor
 reported.
 
-Quake saves eight of the renderer's settings in `config.cfg`: `xgl_smp`,
+Quake saves nine of the renderer's settings in `config.cfg`: `xgl_smp`,
 `xgl_alias_subdivide`, `xgl_entity_triangles`, `xgl_sprite_cells`,
-`xgl_hudpieces`, `xgl_playercolors`, `xgl_ambient` and `xgl_maxlights`. The
+`xgl_hudpieces`, `xgl_playercolors`, `xgl_ambient`, `xgl_maxlights` and
+`xgl_swapthread`. The
 command line is applied after that file and overrides it, as does
-`+xgl_quality` for the settings a tier sets. Any of the eight that is not
+`+xgl_quality` for the settings a tier sets. Any of the nine that is not
 at its default and was not given on the command line is named once at
 startup, in a line beginning `XGL: saved settings in use, not the
 defaults:`.
@@ -853,6 +855,42 @@ main thread, nearly always while the map loads.
   builds no meshes. It would only take turns with the main thread, and hold
   up frames for meshes that no frame is waiting for. It prepares models and
   shares the loading of a map as before, and `xgl_detailbuild` applies.
+
+### The buffer switch thread
+
+A frame ends with the buffer switch, and on the Sun ZX that call does not
+return until the next vertical retrace: 6.6 ms on average, and time in which
+the main thread did nothing. Since XGLQuake 0.1.26 a second thread makes that
+one call (`xgl_swapthread`, 1 by default), and the main thread goes straight
+on to the next frame. It has nothing to do with `xgl_smp` or the number of
+processors: the switch sleeps while it waits, so one processor is enough.
+The mode is reported in one `XGL buffer switch:` line.
+
+- XGL is not asked to do two things at once. Until the main thread has
+  taken the switch back it makes no XGL call and no X call. When it next
+  needs one it waits for the switch thread to return and then for the
+  device to complete the switch, as it always did after a switch of its
+  own.
+- What overlaps the wait is whatever the next frame does before its first
+  drawing call: the game's own logic, the sound, and the world's visibility
+  and selection. To make that as much as possible, the frame's clear and the
+  scene's mapping, camera and lights are not sent to XGL when the frame and
+  the scene begin, but with the first drawing call, in the same order as
+  before. When the switch thread has already returned they are sent at once.
+- A frame that has less computing to do than the wait is long gains only
+  that much, and a frame still lasts a whole number of retrace periods. The
+  gain is in the frames that the saving carries across a period boundary.
+- X input is read just before the switch is handed over, and acted on at the
+  start of the next frame as before: reading it is an X call. The pointer is
+  put back at the center of the window at the same moment. Input that
+  arrives during the wait is read at the end of that frame.
+- The profile's `swap` time is the time the main thread spent waiting for
+  the switch thread, which is what the switch still costs a frame.
+- `xgl_swapthread 0` makes the switch on the main thread, with the frame
+  start sent at once: the sequence of XGL calls of 0.1.25 and before.
+
+The xglbench case `probe/swap/thread` is the measurement this rests on; see
+[measured on the Sun ZX](hardware.md#the-buffer-switch-from-a-second-thread).
 
 Replayed off the machine with the default settings, on walks through three
 maps and on the three demos. How many meshes the worker of a dual SM61

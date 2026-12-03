@@ -40,8 +40,18 @@ static pthread_t owner;
 static unsigned long reported_jobs;
 static int detail_enabled;
 
+static cvar_t *switch_variable;
+
 void Cvar_RegisterVariable(cvar_t *variable)
 {
+    if (!strcmp(variable->name, "xgl_swapthread")) {
+        /* On unless switched off, and kept with the configuration. These
+         * tests begin with it off: the switch thread has a test of its own. */
+        assert(!switch_variable && !strcmp(variable->string, "1") && variable->archive);
+        variable->value = 0;
+        switch_variable = variable;
+        return;
+    }
     assert(!mode_variable && !strcmp(variable->name, "xgl_smp"));
     variable->value = (float)atof(variable->string);
     assert(variable->value == -1);
@@ -633,6 +643,122 @@ static void test_lock(void)
     set_mode(1);
 }
 
+static pthread_t switch_caller;
+static int switch_calls;
+
+static void switch_call(void)
+{
+    /* Made on a thread that is neither the main one nor the worker. */
+    assert(!pthread_equal(pthread_self(), owner));
+    assert(!pthread_equal(pthread_self(), xgl_smp_worker) || !XGL_SMPActive());
+    switch_caller = pthread_self();
+    pthread_mutex_lock(&gate_mutex);
+    entered = 1;
+    ++switch_calls;
+    pthread_cond_broadcast(&gate_changed);
+    while (!released) pthread_cond_wait(&gate_changed, &gate_mutex);
+    pthread_mutex_unlock(&gate_mutex);
+}
+
+/* The buffer switch thread: on by its own setting, whatever the number of
+ * processors and whether or not there is a worker. */
+static void test_switch(void)
+{
+    pthread_t opener;
+    int before, i;
+    assert(switch_variable && !XGL_SMPSwitchActive());
+    /* Without the thread nothing is taken, and nothing is ever busy. */
+    assert(!XGL_SMPSwitch(switch_call) && !XGL_SMPSwitchBusy());
+    XGL_SMPSwitchWait();
+    assert(!switch_calls);
+    before = threads_created;
+    switch_variable->value = 1;
+    XGL_SMPUpdate();
+    assert(XGL_SMPSwitchActive() && threads_created == before + 1);
+    assert(strstr(console_message, "XGL buffer switch: on a thread of its own"));
+    assert(online_cpus == 1);
+    /* Said once, and the thread started once. */
+    console_message[0] = 0;
+    XGL_SMPUpdate();
+    assert(!console_message[0] && threads_created == before + 1);
+    assert(!XGL_SMPSwitch(NULL) && !XGL_SMPSwitchBusy());
+    /* Handed over, the call is in progress there while this thread goes on,
+     * and a second is refused until it has returned. */
+    close_gate();
+    assert(XGL_SMPSwitch(switch_call));
+    wait_entered();
+    assert(XGL_SMPSwitchBusy() && switch_calls == 1);
+    assert(!XGL_SMPSwitch(switch_call));
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    XGL_SMPSwitchWait();
+    assert(!XGL_SMPSwitchBusy() && switch_calls == 1);
+    pthread_join(opener, NULL);
+    /* The same thread serves every call. */
+    for (i = 0; i < 50; ++i) {
+        opener = switch_caller;
+        assert(XGL_SMPSwitch(switch_call));
+        XGL_SMPSwitchWait();
+        assert(pthread_equal(opener, switch_caller));
+    }
+    assert(switch_calls == 51 && threads_created == before + 1);
+    /* It is apart from the worker: there with the worker off, and still
+     * there when the worker comes and goes. */
+    set_mode(0);
+    assert(!XGL_SMPActive() && XGL_SMPSwitchActive());
+    assert(XGL_SMPSwitch(switch_call));
+    XGL_SMPSwitchWait();
+    set_mode(1);
+    assert(XGL_SMPActive() && XGL_SMPSwitchActive());
+    assert(XGL_SMPSwitch(switch_call));
+    XGL_SMPSwitchWait();
+    assert(switch_calls == 53);
+    /* Switched off while a call is in progress: the call is finished
+     * before the thread is gone. */
+    close_gate();
+    assert(XGL_SMPSwitch(switch_call));
+    wait_entered();
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    switch_variable->value = 0;
+    XGL_SMPUpdate();
+    assert(!XGL_SMPSwitchActive() && !XGL_SMPSwitchBusy() && switch_calls == 54);
+    assert(strstr(console_message, "XGL buffer switch: on the main thread"));
+    pthread_join(opener, NULL);
+    open_gate();
+    assert(!XGL_SMPSwitch(switch_call) && switch_calls == 54);
+    /* A thread that cannot be started is said so, and the caller makes its
+     * own calls. It is not tried for again with every frame. */
+    creation_error = EAGAIN;
+    console_error[0] = 0;
+    switch_variable->value = 1;
+    XGL_SMPUpdate();
+    assert(!XGL_SMPSwitchActive() && strstr(console_error, "buffer switch thread"));
+    assert(strstr(console_error, strerror(EAGAIN)));
+    assert(strstr(console_message, "XGL buffer switch: on the main thread"));
+    assert(!XGL_SMPSwitch(switch_call));
+    creation_error = 0;
+    before = threads_created;
+    XGL_SMPUpdate();
+    assert(!XGL_SMPSwitchActive() && threads_created == before);
+    /* Shutdown ends it, call in progress and all. */
+    switch_variable->value = 0;
+    XGL_SMPUpdate();
+    switch_variable->value = 1;
+    XGL_SMPPrepare();
+    assert(XGL_SMPSwitchActive() && threads_created == before + 1);
+    close_gate();
+    assert(XGL_SMPSwitch(switch_call));
+    wait_entered();
+    assert(!pthread_create(&opener, NULL, open_gate_later, NULL));
+    XGL_SMPShutdown();
+    assert(!XGL_SMPSwitchActive() && switch_calls == 55);
+    pthread_join(opener, NULL);
+    switch_variable->value = 0;
+    XGL_SMPInit();
+    XGL_SMPUpdate();
+    assert(!XGL_SMPSwitchActive());
+    set_mode(1);
+}
+
 int main(void)
 {
     int before;
@@ -663,6 +789,7 @@ int main(void)
     test_background();
     test_share();
     test_lock();
+    test_switch();
     set_mode(0);
     set_mode(-1);
     assert(!XGL_SMPActive());

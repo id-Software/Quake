@@ -49,7 +49,10 @@ times and per-frame counts:
 - `submit`: time inside triangle, rectangle and text calls.
 - `sync`: time waiting for the device to finish queued work; `waits` counts
   those waits.
-- `swap`: the buffer switch, which waits for retrace.
+- `swap`: the buffer switch, which waits for retrace. With the switch on a
+  thread of its own (`xgl_swapthread 1`, the default since 0.1.26) this is
+  the time the main thread waited for that thread before its first drawing
+  call, and smaller: the rest of the wait was spent on the next frame.
 - `state`: time in the attribute calls that change between illuminated and
   unlit drawing, select lights or change blending; `state changes` counts
   them. The device

@@ -6,6 +6,7 @@
 #include "xgl_backend.h"
 #include "xgl_audio.h"
 #include "xgl_profile.h"
+#include "xgl_smp.h"
 #include <xgl/xgl.h>
 #include <math.h>
 #include <stddef.h>
@@ -90,6 +91,14 @@ typedef struct {
     int count, lit, zwrite, applied_lit, applied_zwrite;
     int errors, fatal, font_next, ui_glyph_count, ui_quad_count, ui_text_used;
     int scene_pending, ui_pending, ui_quad_first, text_color_valid;
+    /* switching: the buffer switch was handed to its own thread and the main
+     * thread has not yet taken it back; until it has, it makes no XGL call.
+     * frame_begin, scene_begin: the native part of BeginFrame or BeginScene
+     * is still owed, put off so that the main thread can compute while the
+     * switch waits for the retrace. ready_busy: native_ready is at work. */
+    int switching, frame_begin, scene_begin, ready_busy, begin_rows;
+    Xgl_bounds_d3d scene_window, scene_bounds;
+    Xgl_matrix_f3d scene_matrix;
     /* The scene's dynamic lights, and which of them lit world geometry uses. */
     xgl_point_light_t point_lights[XGL_POINT_LIGHTS];
     int light_count, light_mask, applied_mask;
@@ -114,6 +123,7 @@ static cvar_t xgl_lightfalloff = {"xgl_lightfalloff", "2", false, false, 0, NULL
 static cvar_t xgl_lightrange = {"xgl_lightrange", "4", false, false, 0, NULL};
 
 static void update_gamma(void);
+static void native_ready(void);
 
 static float bound_color(float value)
 {
@@ -211,6 +221,7 @@ static void identity_transform(Xgl_trans transform)
     int i;
     memset(matrix, 0, sizeof(matrix));
     for (i = 0; i < 4; ++i) matrix[i][i] = 1;
+    native_ready();
     xb.stage = "identity transform";
     xgl_transform_write(transform, matrix);
     native_check();
@@ -229,8 +240,9 @@ static void palette_color(int index, Xgl_color *color)
 static void complete_scene(void)
 {
     double start;
-    xb.stage = "scene completion";
     if (xb.scene && xb.scene_pending && !xb.fatal) {
+        native_ready();
+        xb.stage = "scene completion";
         XGL_AudioUpdate();
         start = XGL_ProfileNow();
         xgl_context_flush(xb.scene, XGL_FLUSH_SYNCHRONIZE);
@@ -251,6 +263,7 @@ static void submit_ui_quads(void)
     first = xb.ui_quad_first;
     count = xb.ui_quad_count - first;
     if (!count) return;
+    native_ready();
     native_check();
     facets = &xb.ui_facets[first];
     facets->facet_type = XGL_FACET_COLOR;
@@ -283,6 +296,7 @@ static void submit_ui_text(void)
     int i, j, count;
     count = xb.ui_glyph_count;
     if (xb.ui_run_first == count) return;
+    native_ready();
     submit_ui_quads();
     native_check();
     for (i = xb.ui_run_first; i < count; ++i) {
@@ -339,8 +353,9 @@ void XGL_UIFlush(void)
     double start;
     submit_ui_text();
     submit_ui_quads();
-    xb.stage = "UI completion";
     if (xb.ui && xb.ui_pending && !xb.fatal) {
+        native_ready();
+        xb.stage = "UI completion";
         XGL_AudioUpdate();
         start = XGL_ProfileNow();
         xgl_context_flush(xb.ui, XGL_FLUSH_SYNCHRONIZE);
@@ -359,6 +374,7 @@ static void set_transparency(float opacity, int zwrite)
 {
     int blended;
     blended = opacity < .9999f;
+    native_ready();
     xb.stage = blended ? "blended surface state" : "opaque surface state";
     xgl_object_set(xb.scene,
         XGL_3D_CTX_SURF_TRANSP_METHOD, blended ? XGL_TRANSP_BLENDED : XGL_TRANSP_NONE,
@@ -431,6 +447,7 @@ void XGL_Flush(void)
     double start;
     int triangles;
     if (!xb.count) return;
+    native_ready();
     apply_draw_state();
     triangles = xb.count / 3;
     xb.stage = "triangle submission";
@@ -554,6 +571,7 @@ void XGL_DrawColorStrip(const xgl_color_vertex_t *points, int count,
     if (xb.count && (xb.lit || xb.opacity != opacity || xb.zwrite != zwrite ||
                      opacity < .9999f)) XGL_Flush();
     xb.lit = 0; xb.opacity = opacity; xb.zwrite = zwrite;
+    native_ready();
     apply_draw_state();
     list.pt_type = XGL_PT_COLOR_F3D;
     list.bbox = NULL;
@@ -652,12 +670,11 @@ void XGL_DrawTriangles(const xgl_vertex_t *vertices, int count, int lit,
     XGL_DrawTrianglesStrided(vertices, count, sizeof(*vertices), lit, opacity, zwrite, 0);
 }
 
-static void update_lights(void)
+/* Choose the scene's dynamic lights: no native call. */
+static void choose_lights(void)
 {
     int chosen[XGL_POINT_LIGHTS], i, j, insert, limit;
-    double distances[XGL_POINT_LIGHTS], distance, dx, dy, dz, falloff, range;
-    Xgl_pt_d3d position;
-    Xgl_color color;
+    double distances[XGL_POINT_LIGHTS], distance, dx, dy, dz, range;
     xgl_point_light_t *light;
     for (i = 0; i < XGL_POINT_LIGHTS; ++i) { chosen[i] = -1; distances[i] = 1e30; }
     limit = (int)xgl_maxlights.value;
@@ -675,15 +692,6 @@ static void update_lights(void)
         for (j = limit - 1; j > insert; --j) { distances[j] = distances[j-1]; chosen[j] = chosen[j-1]; }
         distances[insert] = distance; chosen[insert] = i;
     }
-    memset(&color, 0, sizeof(color));
-    color.rgb.r = color.rgb.g = color.rgb.b = 1;
-    /* XGL attenuates by 1 / (C1 + C2 * distance) and offers nothing steeper.
-     * A falloff of 1 is the gentle curve this renderer began with, which is
-     * still a fifth at four radii; larger values pull the light in toward
-     * its source so that geometry beyond the range can go unlit unnoticed. */
-    falloff = xgl_lightfalloff.value;
-    if (!(falloff >= 1)) falloff = 1;
-    if (falloff > 64) falloff = 64;
     range = xgl_lightrange.value;
     if (!(range > 0)) range = 0;
     xb.light_count = 0;
@@ -693,19 +701,41 @@ static void update_lights(void)
         VectorCopy(cl_dlights[j].origin, light->origin);
         light->radius = cl_dlights[j].radius;
         light->range = (float)(range * cl_dlights[j].radius);
-        position.x = cl_dlights[j].origin[0];
-        position.y = cl_dlights[j].origin[1];
-        position.z = cl_dlights[j].origin[2];
-        xb.stage = "point light";
-        xgl_object_set(xb.lights[i+1], XGL_LIGHT_TYPE, XGL_LIGHT_POSITIONAL,
-            XGL_LIGHT_COLOR, &color, XGL_LIGHT_POSITION, &position,
-            XGL_LIGHT_ATTENUATION_1, 1.0,
-            XGL_LIGHT_ATTENUATION_2, falloff / (double)cl_dlights[j].radius, 0);
-        native_check();
     }
     /* The switches are set with the illumination state, when and if lit
      * geometry is drawn: most frames have none. */
     xb.light_mask = (1 << xb.light_count) - 1;
+}
+
+/* Give the chosen lights to XGL. */
+static void set_lights(void)
+{
+    double falloff;
+    Xgl_pt_d3d position;
+    Xgl_color color;
+    const xgl_point_light_t *light;
+    int i;
+    memset(&color, 0, sizeof(color));
+    color.rgb.r = color.rgb.g = color.rgb.b = 1;
+    /* XGL attenuates by 1 / (C1 + C2 * distance) and offers nothing steeper.
+     * A falloff of 1 is the gentle curve this renderer began with, which is
+     * still a fifth at four radii; larger values pull the light in toward
+     * its source so that geometry beyond the range can go unlit unnoticed. */
+    falloff = xgl_lightfalloff.value;
+    if (!(falloff >= 1)) falloff = 1;
+    if (falloff > 64) falloff = 64;
+    for (i = 0; i < xb.light_count; ++i) {
+        light = &xb.point_lights[i];
+        position.x = light->origin[0];
+        position.y = light->origin[1];
+        position.z = light->origin[2];
+        xb.stage = "point light";
+        xgl_object_set(xb.lights[i+1], XGL_LIGHT_TYPE, XGL_LIGHT_POSITIONAL,
+            XGL_LIGHT_COLOR, &color, XGL_LIGHT_POSITION, &position,
+            XGL_LIGHT_ATTENUATION_1, 1.0,
+            XGL_LIGHT_ATTENUATION_2, falloff / (double)light->radius, 0);
+        native_check();
+    }
 }
 
 int XGL_PointLights(const xgl_point_light_t **lights)
@@ -772,20 +802,11 @@ static int keep_viewport(int rows)
     return rows;
 }
 
-void XGL_BeginFrame(void)
+/* The native part of BeginFrame: the clear. */
+static void begin_frame_native(void)
 {
     int rows;
-    if (!xb.system) return;
-    XGL_ProfileBeginFrame();
-    XGL_AudioUpdate();
-    update_gamma();
-    XGL_Flush(); XGL_UIFlush(); complete_scene();
-    xb.frame = 1; xb.scene_active = 0; xb.ui_active = 0; xb.overlay_3d = 0;
-    xb.console_lines = 0;
-    /* Rows are only left alone when a screen row is a device row. */
-    rows = xb.keep_request;
-    xb.keep_request = 0;
-    if (rows >= xb.height || xb.width != (int)vid.width || xb.height != (int)vid.height) rows = 0;
+    rows = xb.begin_rows;
     set_transparency(1, 1);
     xb.stage = "frame clear state";
     xgl_object_set(xb.scene,
@@ -806,8 +827,118 @@ void XGL_BeginFrame(void)
         xgl_object_set(xb.scene, XGL_CTX_DC_VIEWPORT, &xb.full_viewport,
                        XGL_CTX_VDC_MAP, XGL_VDC_MAP_ALL, 0);
         native_check();
-        XGL_ProfileCount(XGL_PROFILE_BAR_KEPT, 1);
     }
+    xb.begin_rows = rows;
+}
+
+/* The native part of BeginScene: mapping, camera and lights. */
+static void begin_scene_native(void)
+{
+    xb.stage = "scene mapping";
+    xgl_object_set(xb.scene,
+        XGL_CTX_VDC_MAP, XGL_VDC_MAP_ALL,
+        XGL_CTX_VDC_ORIENTATION, XGL_Y_DOWN_Z_AWAY,
+        XGL_CTX_VDC_WINDOW, &xb.scene_window, XGL_CTX_VIEW_CLIP_BOUNDS, &xb.scene_bounds,
+        XGL_CTX_CLIP_PLANES, XGL_CLIP_XMIN | XGL_CLIP_XMAX | XGL_CLIP_YMIN |
+            XGL_CLIP_YMAX | XGL_CLIP_ZMIN | XGL_CLIP_ZMAX,
+        XGL_3D_CTX_HLHSR_MODE, XGL_HLHSR_Z_BUFFER, 0);
+    native_check();
+    identity_transform(xb.model);
+    xb.stage = "camera transform";
+    xgl_transform_write(xb.view, xb.scene_matrix);
+    native_check();
+    set_lights();
+    xb.applied_lit = xb.applied_zwrite = xb.applied_mask = -1; xb.applied_opacity = -1;
+    native_check();
+}
+
+/* The one call made on the switch thread, when there is one. */
+static void switch_buffers(void)
+{
+    xgl_context_new_frame(xb.scene);
+}
+
+/* Whether the switch thread is still inside its call. */
+static int switch_busy(void)
+{
+    return xb.switching && XGL_SMPSwitchBusy();
+}
+
+/* Take the buffer switch back from its thread: wait for it to return, then
+ * for the device to complete it, as the main thread did after a switch of
+ * its own. The time waited here is the profile's swap time. */
+static void finish_switch(void)
+{
+    double start;
+    int busy;
+    if (!xb.switching) return;
+    start = XGL_ProfileNow();
+    XGL_SMPSwitchWait();
+    XGL_ProfileAdd(XGL_PROFILE_SWAP, start);
+    xb.switching = 0;
+    xb.scene_pending = 1;
+    native_check();
+    busy = xb.ready_busy;
+    xb.ready_busy = 1;
+    complete_scene();
+    xb.ready_busy = busy;
+}
+
+/* Called before any XGL call: no such call may be made while the switch
+ * thread is inside XGL, and those that BeginFrame and BeginScene put off
+ * come first. */
+static void native_ready(void)
+{
+    if (xb.ready_busy || !(xb.switching | xb.frame_begin | xb.scene_begin)) return;
+    xb.ready_busy = 1;
+    finish_switch();
+    if (xb.frame_begin) {
+        xb.frame_begin = 0;
+        begin_frame_native();
+    }
+    if (xb.scene_begin) {
+        xb.scene_begin = 0;
+        begin_scene_native();
+    }
+    xb.ready_busy = 0;
+}
+
+int XGLB_SwitchBusy(void)
+{
+    return switch_busy();
+}
+
+void XGLB_SwitchFinish(void)
+{
+    finish_switch();
+}
+
+void XGL_BeginFrame(void)
+{
+    int rows;
+    if (!xb.system) return;
+    XGL_ProfileBeginFrame();
+    XGL_AudioUpdate();
+    update_gamma();
+    /* Whatever a frame that never ended left behind. A frame that did end
+     * left nothing, and none of these then makes a native call. */
+    xb.frame_begin = xb.scene_begin = 0;
+    XGL_Flush(); XGL_UIFlush(); complete_scene();
+    xb.frame = 1; xb.scene_active = 0; xb.ui_active = 0; xb.overlay_3d = 0;
+    xb.console_lines = 0;
+    /* Rows are only left alone when a screen row is a device row. */
+    rows = xb.keep_request;
+    xb.keep_request = 0;
+    if (rows >= xb.height || xb.width != (int)vid.width || xb.height != (int)vid.height) rows = 0;
+    xb.begin_rows = rows;
+    xb.frame_begin = 1;
+    /* While the switch thread is busy the clear waits for the frame's first
+     * drawing call, and the main thread computes meanwhile. Not when the
+     * device's viewport has yet to be read: the rows kept depend on it. */
+    if ((rows && !xb.viewport_state) || !switch_busy()) native_ready();
+    if (xb.frame_begin) rows = xb.viewport_state > 0 ? rows : 0;
+    else rows = xb.begin_rows;
+    if (rows) XGL_ProfileCount(XGL_PROFILE_BAR_KEPT, 1);
     xb.keep_streak = rows && rows == xb.kept_rows ? xb.keep_streak + 1 : (rows != 0);
     xb.kept_rows = rows;
 }
@@ -821,7 +952,6 @@ void XGL_SetConsoleClip(int lines)
 
 void XGL_BeginScene(void)
 {
-    Xgl_matrix_f3d matrix;
     Xgl_bounds_d3d bounds, window;
     double sx, sy, left, top, span_x, span_y, console_edge;
     double near_clip, far_clip, a, offset, tx, ty;
@@ -853,39 +983,31 @@ void XGL_BeginScene(void)
     if (console_edge >= top + span_y) return;
     if (console_edge > top)
         bounds.ymin = -1 + 2 * (console_edge - top) / span_y;
-    xb.stage = "scene mapping";
-    xgl_object_set(xb.scene,
-        XGL_CTX_VDC_MAP, XGL_VDC_MAP_ALL,
-        XGL_CTX_VDC_ORIENTATION, XGL_Y_DOWN_Z_AWAY,
-        XGL_CTX_VDC_WINDOW, &window, XGL_CTX_VIEW_CLIP_BOUNDS, &bounds,
-        XGL_CTX_CLIP_PLANES, XGL_CLIP_XMIN | XGL_CLIP_XMAX | XGL_CLIP_YMIN |
-            XGL_CLIP_YMAX | XGL_CLIP_ZMIN | XGL_CLIP_ZMAX,
-        XGL_3D_CTX_HLHSR_MODE, XGL_HLHSR_Z_BUFFER, 0);
-    native_check();
+    xb.scene_window = window;
+    xb.scene_bounds = bounds;
     near_clip = XGL_NEAR_CLIP; far_clip = 4096;
     a = far_clip / (far_clip - near_clip);
     offset = -near_clip * a;
     tx = 1.0 / tan(r_refdef.fov_x * M_PI / 360.0);
     ty = 1.0 / tan(r_refdef.fov_y * M_PI / 360.0);
-    memset(matrix, 0, sizeof(matrix));
+    memset(xb.scene_matrix, 0, sizeof(xb.scene_matrix));
     for (i = 0; i < 3; ++i) {
-        matrix[i][0] = (float)(vright[i] * tx);
-        matrix[i][1] = (float)(-vup[i] * ty);
-        matrix[i][2] = (float)(vpn[i] * a);
-        matrix[i][3] = vpn[i];
-        matrix[3][0] -= r_origin[i] * matrix[i][0];
-        matrix[3][1] -= r_origin[i] * matrix[i][1];
-        matrix[3][2] -= r_origin[i] * matrix[i][2];
-        matrix[3][3] -= r_origin[i] * matrix[i][3];
+        xb.scene_matrix[i][0] = (float)(vright[i] * tx);
+        xb.scene_matrix[i][1] = (float)(-vup[i] * ty);
+        xb.scene_matrix[i][2] = (float)(vpn[i] * a);
+        xb.scene_matrix[i][3] = vpn[i];
+        xb.scene_matrix[3][0] -= r_origin[i] * xb.scene_matrix[i][0];
+        xb.scene_matrix[3][1] -= r_origin[i] * xb.scene_matrix[i][1];
+        xb.scene_matrix[3][2] -= r_origin[i] * xb.scene_matrix[i][2];
+        xb.scene_matrix[3][3] -= r_origin[i] * xb.scene_matrix[i][3];
     }
-    matrix[3][2] += (float)offset;
-    identity_transform(xb.model);
-    xb.stage = "camera transform";
-    xgl_transform_write(xb.view, matrix);
-    native_check();
-    update_lights();
-    xb.applied_lit = xb.applied_zwrite = xb.applied_mask = -1; xb.applied_opacity = -1;
+    xb.scene_matrix[3][2] += (float)offset;
+    choose_lights();
     xb.scene_active = 1; xb.ui_active = 0; xb.overlay_3d = 0;
+    /* The mapping, camera and lights reach XGL with the first drawing call
+     * if the switch thread is still busy, and at once if not. */
+    xb.scene_begin = 1;
+    if (!switch_busy()) native_ready();
     native_check();
 }
 
@@ -898,6 +1020,7 @@ void XGL_EndScene(void)
 static void begin_ui(void)
 {
     if (!xb.frame) return;
+    native_ready();
     if (xb.scene_active) XGL_EndScene();
     if (!xb.ui_active) { complete_scene(); xb.ui_active = 1; }
 }
@@ -1207,17 +1330,28 @@ void XGL_EndFrame(void)
 {
     double start;
     if (!xb.frame) return;
+    native_ready();
     XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.stage = "buffer switch state";
     xgl_object_set(xb.scene, XGL_CTX_NEW_FRAME_ACTION, XGL_CTX_NEW_FRAME_SWITCH_BUFFER, 0);
     native_check();
     xb.stage = "buffer switch";
-    start = XGL_ProfileNow();
-    xgl_context_new_frame(xb.scene);
-    XGL_ProfileAdd(XGL_PROFILE_SWAP, start);
-    xb.scene_pending = 1;
-    native_check();
-    complete_scene();
+    if (XGL_SMPSwitchActive()) {
+        /* The switch does not return before the next retrace. Its thread
+         * makes it, and the main thread goes on to the next frame's work,
+         * making no XGL or X call until it has taken the switch back: so
+         * the X input that has arrived is read now. */
+        XGL_ReadInput();
+        xb.switching = XGL_SMPSwitch(switch_buffers);
+    }
+    if (!xb.switching) {
+        start = XGL_ProfileNow();
+        switch_buffers();
+        XGL_ProfileAdd(XGL_PROFILE_SWAP, start);
+        xb.scene_pending = 1;
+        native_check();
+        complete_scene();
+    }
     xb.frame = xb.scene_active = xb.ui_active = 0;
     XGL_ProfileEndFrame();
 }
@@ -1228,6 +1362,7 @@ int XGL_ReadScreen(byte *rgb, int width, int height)
     Xgl_color color;
     int x, y, obscured;
     if (!xb.system || !rgb || width <= 0 || height <= 0 || xb.errors) return 0;
+    native_ready();
     XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.stage = "screenshot source";
     xgl_object_set(xb.raster, XGL_RAS_SOURCE_BUFFER,
@@ -1257,6 +1392,7 @@ int XGL_ReadScreen(byte *rgb, int width, int height)
 void XGLB_Resize(int width, int height)
 {
     if (!xb.system || width < 1 || height < 1) return;
+    native_ready();
     XGL_Flush(); XGL_UIFlush(); complete_scene();
     xb.width = width; xb.height = height;
     /* The buffers' contents are gone and the device viewport is another. */
@@ -1271,6 +1407,8 @@ void XGLB_Resize(int width, int height)
 void XGLB_Shutdown(void)
 {
     if (xb.system) {
+        /* Not while the switch thread, if it still exists, is inside XGL. */
+        if (xb.switching) XGL_SMPSwitchWait();
         /* xgl_close destroys child objects, including queued volatile work. */
         xgl_close(xb.system);
     }

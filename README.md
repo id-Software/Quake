@@ -108,6 +108,7 @@ than leaving it out.
 | `+xgl_alias_strips 0` | Send every model triangle separately. By default runs of four and more go out as triangle strips. |
 | `+xgl_alias_fit 0` | Color each corner of a model's triangles from the one skin texel it lands on. By default the corners have the colors that fit the skin best, worked out as a map loads; see [model colors](docs/render.md#model-colors). |
 | `+xgl_smp off` | Do everything on one thread. The default, `auto`, detects multiple CPUs and uses a helper thread to prepare models, share the loading of a map and build wall meshes; `on` requests the helper. 0, 1 and -1 mean off, on and auto, but a command line cannot carry -1: an option ends at a minus sign. |
+| `+xgl_swapthread 0` | Make the buffer switch that ends a frame on the main thread. By default a thread of its own makes it, so that the next frame's computing overlaps the wait for the retrace. |
 | `+xgl_detailtris 3072` | Set the detailed world triangle allowance; complete coarse faces remain. |
 | `+xgl_detailerror 16` | Set how much a texture or shadow must differ before it is given more triangles; larger is coarser. |
 | `+xgl_detaildensity 160` | Set how many triangles a face may have for its apparent size; 0 gives every face the same limit. |
@@ -233,6 +234,14 @@ Measured with XGLQuake 0.1.23 on the SS10 with two 60 MHz SM61s and the ZX,
 21.1 FPS). On one processor `on` starts the helper but it builds no wall
 meshes, and is not expected to help. Details and method are in
 [testing](docs/test.md#measured-with-two-processors-xglquake-0123).
+
+Apart from that helper, and on any number of processors, the buffer switch
+that ends each frame is made on a thread of its own since XGLQuake 0.1.26:
+the switch waits for the display's next retrace, and the main thread now
+starts on the next frame meanwhile. `+xgl_swapthread 0` puts the switch back
+on the main thread; the setting is saved in `config.cfg`. The gain in the
+game has not been measured yet; see
+[testing](docs/test.md#compare-the-buffer-switch-on-and-off-its-own-thread).
 
 ## More documentation
 

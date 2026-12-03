@@ -30,6 +30,33 @@ A saving that does not carry a frame across one of these boundaries changes
 its profile but not its duration. An average such as a timedemo result mixes
 frames of different lengths.
 
+### The buffer switch from a second thread
+
+Measured on 3 December 2026 with xglbench 0.9.6 (`probe/swap`, built with
+`XB_THREADS=1`, XGLQuake 0.1.25) on the SPARCstation 10 with two 60 MHz SM61s,
+320x240, 200 switches each:
+
+| | Switch by the main thread | Switch by a second thread |
+| --- | ---: | ---: |
+| Period, median | 13.12 ms | 13.11 ms |
+| Period, least to most | 2.21 to 23.98 ms | 12.27 to 13.84 ms |
+| Time in the switch call, median | 12.76 ms | 11.85 ms |
+| Completion wait after it, median | 0.35 ms | 0.50 ms |
+| Main thread's share of its processor meanwhile | none | 99% (least 97%) |
+
+- The switch works from a second thread, with no XGL error, and still waits
+  for one retrace. In the threaded case the main thread cleared the buffer
+  and waited for completion between switches, as the game does; no XGL call
+  overlapped another.
+- The main thread computed throughout the wait. This is what
+  `xgl_swapthread` uses (XGLQuake 0.1.26 and later).
+- The switch sleeps: the process used about 0.6 to 1.3 ms of processor time
+  per 13 ms switch in the timed part of each case, where a switch that spun
+  would use 13 ms. One processor should therefore gain the same, but the
+  share above was measured with two; with one it has not been measured.
+- Not shown: hours of running, and X calls beside the switch. The game
+  makes none while the switch thread is busy.
+
 ### Triangles: illumination and lights
 
 2,048 smooth-shaded triangles of about 22 pixels each, complete draw:

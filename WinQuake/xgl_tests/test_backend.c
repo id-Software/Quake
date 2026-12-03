@@ -89,6 +89,33 @@ void XGL_ProfileCount(xgl_profile_counter_t counter, unsigned long count)
 }
 void XGL_AudioUpdate(void) { ++audio_updates; }
 
+/* The buffer switch thread, played on one thread: a call handed over stays
+ * pending until the test lets the retrace come, or the backend waits for
+ * it. Every mock XGL call checks that none is made meanwhile. */
+static int thread_on, thread_busy, thread_inside;
+static int read_inputs, switch_waits, thread_switches, close_calls, switch_error;
+static void (*thread_call)(void);
+int XGL_SMPSwitchActive(void) { return thread_on; }
+int XGL_SMPSwitch(void (*function)(void))
+{
+    if (!thread_on || thread_busy) return 0;
+    thread_call = function;
+    thread_busy = 1;
+    return 1;
+}
+int XGL_SMPSwitchBusy(void) { return thread_busy; }
+static void retrace(void)
+{
+    if (!thread_busy) return;
+    thread_inside = 1;
+    thread_call();
+    thread_inside = 0;
+    thread_busy = 0;
+}
+void XGL_SMPSwitchWait(void) { ++switch_waits; retrace(); }
+void XGL_ReadInput(void) { assert(!thread_busy); ++read_inputs; }
+static void native_call(void) { assert(!thread_busy || thread_inside); }
+
 static void native_event(char event)
 {
     assert(native_event_count + 1 < (int)sizeof(native_events));
@@ -116,6 +143,7 @@ void xgl_object_set(Xgl_object object, ...)
     va_list args;
     int attribute, value, light;
     Xgl_color *color;
+    native_call();
     va_start(args, object);
     while ((attribute = va_arg(args, int)) != 0) {
         switch (attribute) {
@@ -191,6 +219,7 @@ void xgl_object_set(Xgl_object object, ...)
 
 void xgl_object_get(Xgl_object object, Xgl_attribute attribute, void *result)
 {
+    native_call();
     if (attribute == XGL_CTX_DC_VIEWPORT) {
         /* Read while XGL's own mapping is in force. */
         assert(object == xb.scene && mapping == XGL_VDC_MAP_ALL);
@@ -204,6 +233,7 @@ void xgl_object_get(Xgl_object object, Xgl_attribute attribute, void *result)
 
 void xgl_transform_write(Xgl_trans transform, void *matrix)
 {
+    native_call();
     if (transform == xb.view) memcpy(view_matrix, matrix, sizeof(view_matrix));
     else {
         assert(transform == xb.model);
@@ -214,6 +244,7 @@ void xgl_transform_write(Xgl_trans transform, void *matrix)
 void xgl_context_flush(Xgl_ctx context, Xgl_flush_action action)
 {
     int i;
+    native_call();
     assert(action == XGL_FLUSH_SYNCHRONIZE);
     assert(context == xb.scene || context == xb.ui);
     ++flush_calls;
@@ -240,10 +271,17 @@ void xgl_context_flush(Xgl_ctx context, Xgl_flush_action action)
 
 void xgl_context_new_frame(Xgl_ctx context)
 {
+    native_call();
     assert(context == xb.scene);
     if (actions & XGL_CTX_NEW_FRAME_SWITCH_BUFFER) {
         native_event('S');
         ++swap_calls;
+        thread_switches += thread_inside;
+        /* The error callback runs on whichever thread made the call. */
+        if (switch_error) {
+            switch_error = 0;
+            native_error(xb.system);
+        }
     }
     if (actions & XGL_CTX_NEW_FRAME_HLHSR_ACTION) {
         assert(write_mask == (Xgl_usgn32)0xffffffffUL);
@@ -261,6 +299,7 @@ void xgl_triangle_strip(Xgl_ctx context, Xgl_facet_list *facets, Xgl_pt_list *li
 {
     Xgl_pt_color_f3d point;
     Xgl_usgn32 i;
+    native_call();
     assert(context == xb.scene && !facets && list && !list->bbox);
     assert(mapping != XGL_VDC_MAP_OFF);
     assert(list->pt_type == XGL_PT_COLOR_F3D && list->num_pts >= 3);
@@ -287,6 +326,7 @@ void xgl_multi_simple_polygon(Xgl_ctx context, Xgl_facet_flags flags,
     Xgl_usgn32 i;
     int j;
     (void)flags;
+    native_call();
     assert(!box && count > 0);
     assert(context == xb.scene || context == xb.ui);
     /* Nothing is drawn through a viewport the renderer cut short. */
@@ -406,6 +446,7 @@ void xgl_stroke_text_extent(Xgl_ctx context, void *string,
     Xgl_pt_f2d step;
     float cursor, cursor_y;
     int first;
+    native_call();
     assert(context == xb.ui && text_height > 0);
     ++extent_calls;
     text = (const char *)string; cursor = cursor_y = 0; first = 1;
@@ -432,6 +473,7 @@ void xgl_stroke_text(Xgl_ctx context, void *string, void *origin, void *directio
     Xgl_bounds_f2d bounds;
     Xgl_pt_f2d advance;
     float cursor, cursor_y;
+    native_call();
     assert(context == xb.ui && !direction && *(char *)string);
     native_event('T');
     assert(text_calls < 4096 && queued_count < 4096);
@@ -457,7 +499,8 @@ void xgl_stroke_text(Xgl_ctx context, void *string, void *origin, void *directio
     }
 }
 
-void xgl_window_raster_resize(Xgl_win_ras raster) { assert(raster == xb.raster); }
+void xgl_window_raster_resize(Xgl_win_ras raster) { native_call(); assert(raster == xb.raster); }
+void xgl_close(Xgl_sys_state system) { native_call(); assert(system == xb.system); ++close_calls; }
 
 static void reset_backend(void)
 {
@@ -472,6 +515,8 @@ static void reset_backend(void)
     memset(vright, 0, sizeof(vright));
     memset(vup, 0, sizeof(vup));
     memset(&injected_error, 0, sizeof(injected_error));
+    thread_on = thread_busy = thread_inside = 0;
+    read_inputs = switch_waits = thread_switches = close_calls = switch_error = 0;
     xb.system = &handles[0]; xb.raster = &handles[1];
     xb.scene = &handles[2]; xb.ui = &handles[3];
     xb.model = &handles[4]; xb.view = &handles[5];
@@ -1545,6 +1590,212 @@ static void test_completion_and_attribute_reuse(void)
     assert(flush_calls == completed && swap_calls == 1);
 }
 
+/* The native calls made since the mark, in order. */
+static const char *events_since(int mark)
+{
+    return native_events + mark;
+}
+
+/* The buffer switch on a thread of its own: no XGL call while it is there
+ * (every mock checks), and the next frame's clear, camera and lights put off
+ * until its first drawing call so that the frame's computing overlaps the
+ * wait for the retrace. */
+static void test_switch_thread(void)
+{
+    xgl_vertex_t raw[3];
+    Xgl_matrix_f3d plain_view;
+    Xgl_bounds_d3d plain_window, plain_clip;
+    Xgl_pt_d3d plain_light;
+    double plain_falloff;
+    int mark, clears, flushes;
+    reset_backend();
+    memset(raw, 0, sizeof(raw));
+    cl.time = 1;
+    cl_dlights[0].die = 2; cl_dlights[0].radius = 200;
+    cl_dlights[0].origin[0] = 50; cl_dlights[0].origin[1] = 60; cl_dlights[0].origin[2] = 70;
+    /* Without the thread a frame ends as it always did: the switch and the
+     * wait for its completion on the main thread, and no input read. */
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndFrame();
+    assert(!strcmp(native_events, "CGFSF"));
+    assert(swap_calls == 1 && !read_inputs && !switch_waits && !xb.switching);
+    assert(profile_sections[XGL_PROFILE_SWAP] == 1 && !XGLB_SwitchBusy());
+    XGLB_SwitchFinish();
+    assert(!strcmp(native_events, "CGFSF") && !switch_waits);
+    memcpy(plain_view, view_matrix, sizeof(plain_view));
+    plain_window = current_window; plain_clip = current_clip;
+    plain_light = light_position[1]; plain_falloff = light_falloff[1];
+    assert(plain_light.x == 50 && plain_falloff > 0);
+
+    /* With it: the frame is drawn as before and the switch handed over,
+     * input read first. Nothing has waited for anything. */
+    thread_on = 1;
+    mark = native_event_count;
+    XGL_BeginFrame();
+    assert(!strcmp(events_since(mark), "C"));
+    XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "CGF"));
+    assert(read_inputs == 1 && swap_calls == 1 && thread_busy && XGLB_SwitchBusy());
+    assert(actions == XGL_CTX_NEW_FRAME_SWITCH_BUFFER && !switch_waits);
+    assert(profile_sections[XGL_PROFILE_SWAP] == 1);
+
+    /* The next frame begins while the thread is busy: its clear, camera and
+     * lights wait, the main thread chooses lights and batches triangles. */
+    memset(view_matrix, 0, sizeof(view_matrix));
+    memset(&current_window, 0, sizeof(current_window));
+    memset(light_position, 0, sizeof(light_position));
+    clears = clear_calls; flushes = flush_calls;
+    XGL_BeginFrame();
+    XGL_BeginScene();
+    assert(XGL_PointLights(NULL) == 1 && xb.scene_active);
+    XGL_UsePointLights(1);
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    assert(!strcmp(events_since(mark), "CGF") && thread_busy && !switch_waits);
+    assert(clear_calls == clears && view_matrix[0][0] == 0 && light_position[1].x == 0);
+    /* The first drawing call takes the switch back, waits for the device
+     * as the main thread did after its own switch, and then does what was
+     * put off, in the order it would have been done. */
+    XGL_EndScene();
+    assert(!strcmp(events_since(mark), "CGFSFCGF"));
+    assert(swap_calls == 2 && thread_switches == 1 && switch_waits == 1 && !thread_busy);
+    assert(clear_calls == clears + 1 && flush_calls == flushes + 2);
+    assert(profile_sections[XGL_PROFILE_SWAP] == 2);
+    assert(!memcmp(view_matrix, plain_view, sizeof(plain_view)));
+    assert(!memcmp(&current_window, &plain_window, sizeof(plain_window)));
+    assert(!memcmp(&current_clip, &plain_clip, sizeof(plain_clip)));
+    assert(!memcmp(&light_position[1], &plain_light, sizeof(plain_light)));
+    assert(light_falloff[1] == plain_falloff);
+    XGL_EndFrame();
+    assert(read_inputs == 2 && thread_busy && swap_calls == 2);
+
+    /* A thread that has returned by the time the next frame begins is not
+     * waited for, and nothing is put off. */
+    retrace();
+    assert(swap_calls == 3 && thread_switches == 2 && !XGLB_SwitchBusy() && xb.switching);
+    mark = native_event_count;
+    XGL_BeginFrame();
+    assert(!strcmp(events_since(mark), "FC") && !xb.switching);
+    XGL_BeginScene();
+    assert(!xb.scene_begin && !memcmp(view_matrix, plain_view, sizeof(plain_view)));
+    XGL_EndFrame();
+    assert(thread_busy);
+
+    /* A frame of text alone: the clear comes before the text all the same. */
+    mark = native_event_count;
+    XGL_BeginFrame();
+    assert(!events_since(mark)[0]);
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    assert(!strncmp(events_since(mark), "SFCF", 4) && !thread_busy);
+    XGL_EndFrame();
+    assert(strchr(events_since(mark), 'T') && thread_busy);
+
+    /* A frame with nothing in it is still cleared before it is shown. */
+    mark = native_event_count;
+    clears = clear_calls;
+    XGL_BeginFrame();
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "SFCF") && clear_calls == clears + 1 && thread_busy);
+    /* A frame that never ended (an error threw it away) owes nothing: the
+     * next clears once. */
+    XGL_BeginFrame();
+    assert(xb.frame_begin);
+    clears = clear_calls;
+    XGL_BeginFrame();
+    XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndFrame();
+    assert(clear_calls == clears + 1 && thread_busy);
+
+    /* The window code, before a call of its own to X, waits the same way. */
+    mark = native_event_count;
+    XGLB_SwitchFinish();
+    assert(!strcmp(events_since(mark), "SF") && !thread_busy && !xb.switching);
+    XGLB_SwitchFinish();
+    assert(!strcmp(events_since(mark), "SF"));
+    /* So do a screenshot and a resized window. */
+    XGL_BeginFrame(); XGL_EndFrame();
+    assert(thread_busy);
+    XGLB_Resize(640, 480);
+    assert(!thread_busy && !xb.switching);
+    /* The setting turned off: the thread finishes what it has, and the
+     * frames after are switched on the main thread again. */
+    XGL_BeginFrame(); XGL_EndFrame();
+    assert(thread_busy);
+    thread_on = 0;
+    retrace();
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "FCFSF") && !xb.switching && !thread_busy);
+
+    /* Rows kept for the status bar. While the device's viewport is unknown
+     * the frame start is not put off: the answer decides what is kept. */
+    reset_backend();
+    thread_on = 1;
+    XGL_BeginFrame(); XGL_EndFrame();
+    XGL_SetFrameKeep(48);
+    XGL_BeginFrame();
+    assert(!thread_busy && viewport_gets == 1 && clear_viewport.ymax == 479 - 48);
+    assert(XGL_FrameKeepStreak() == 1 && profile_counts[XGL_PROFILE_BAR_KEPT] == 1);
+    XGL_EndFrame();
+    /* Once it is known the clear is put off, and what it will keep is told
+     * at once. */
+    XGL_SetFrameKeep(48);
+    clears = clear_calls;
+    XGL_BeginFrame();
+    assert(thread_busy && clear_calls == clears && viewport_sets == 2);
+    assert(XGL_FrameKeepStreak() == 2 && profile_counts[XGL_PROFILE_BAR_KEPT] == 2);
+    XGL_UIFill(0, 0, 8, 8, 1, 1);
+    XGL_UIFlush();
+    assert(clear_calls == clears + 1 && clear_viewport.ymax == 479 - 48 && viewport_sets == 4);
+    assert(mapping == XGL_VDC_MAP_ALL && dc_viewport.ymax == 479 && viewport_gets == 1);
+    XGL_EndFrame();
+    XGL_BeginFrame();
+    assert(thread_busy && XGL_FrameKeepStreak() == 0);
+    XGL_EndFrame();
+    assert(clear_viewport.ymax == 479);
+    /* A device whose viewport cannot be cut keeps nothing, put off or not. */
+    reset_backend();
+    thread_on = 1;
+    viewport_origin = 16; dc_viewport.ymin = 16; dc_viewport.ymax = 16 + 479;
+    XGL_BeginFrame(); XGL_EndFrame();
+    XGL_SetFrameKeep(48); XGL_BeginFrame();
+    assert(!thread_busy && viewport_gets == 1 && XGL_FrameKeepStreak() == 0);
+    XGL_EndFrame();
+    XGL_SetFrameKeep(48); XGL_BeginFrame();
+    assert(thread_busy && XGL_FrameKeepStreak() == 0 && !profile_counts[XGL_PROFILE_BAR_KEPT]);
+    XGL_EndFrame();
+    assert(!viewport_sets && clear_viewport.ymin == 16 && clear_viewport.ymax == 16 + 479);
+
+    /* An XGL error during the switch is the main thread's to report, when
+     * it takes the switch back. */
+    reset_backend();
+    thread_on = 1;
+    XGL_BeginFrame(); XGL_EndFrame();
+    injected_error.type = XGL_ERROR_RECOVERABLE;
+    injected_error.msg = "switch failed";
+    switch_error = 1;
+    fatal_message[0] = 0;
+    expect_failure = 1;
+    if (!setjmp(expected_failure)) {
+        XGL_BeginFrame();
+        XGL_UIFill(0, 0, 8, 8, 1, .5f);
+        assert(!"an error in the switch went unreported");
+    }
+    expect_failure = 0;
+    assert(strstr(fatal_message, "buffer switch") && strstr(fatal_message, "switch failed"));
+
+    /* Shutdown waits for a switch in progress before XGL is closed. */
+    reset_backend();
+    thread_on = 1;
+    XGL_BeginFrame(); XGL_EndFrame();
+    assert(thread_busy);
+    XGLB_Shutdown();
+    assert(swap_calls == 1 && thread_switches == 1 && close_calls == 1 && !thread_busy);
+}
+
 static void test_point_light_selection(void)
 {
     static const float distances[7] = {0, 0, 100, 5, 10, 20, 1};
@@ -1744,6 +1995,7 @@ int main(void)
     test_ui_batch_order_and_capacity();
     test_completion_and_attribute_reuse();
     test_point_light_selection();
+    test_switch_thread();
     test_error_diagnostics();
     puts("XGL backend contracts passed (API state/matrices; no device rendering)");
     return 0;

@@ -60,6 +60,132 @@ static struct {
     int count, next;
 } xgl_smp_share;
 
+/* The buffer switch thread. The switch does not return until the display's
+ * next retrace; on a thread of its own, the main thread computes meanwhile.
+ * It sleeps while it waits, so one processor is enough. The main thread
+ * owns everything here but the three variables the mutex protects. */
+static cvar_t xgl_swapthread = {"xgl_swapthread", "1", true, false, 0, NULL};
+static pthread_t xgl_switch_thread;
+static pthread_mutex_t xgl_switch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t xgl_switch_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t xgl_switch_done = PTHREAD_COND_INITIALIZER;
+static void (*xgl_switch_function)(void);
+static int xgl_switch_busy, xgl_switch_stop;
+static int xgl_switch_active, xgl_switch_applied, xgl_switch_reported, xgl_switch_error;
+
+static void *xgl_switch_main(void *unused)
+{
+    void (*function)(void);
+    (void)unused;
+    pthread_mutex_lock(&xgl_switch_mutex);
+    for (;;) {
+        while (!xgl_switch_function && !xgl_switch_stop)
+            pthread_cond_wait(&xgl_switch_work, &xgl_switch_mutex);
+        function = xgl_switch_function;
+        if (!function) break;
+        xgl_switch_function = NULL;
+        pthread_mutex_unlock(&xgl_switch_mutex);
+        function();
+        pthread_mutex_lock(&xgl_switch_mutex);
+        xgl_switch_busy = 0;
+        pthread_cond_signal(&xgl_switch_done);
+    }
+    pthread_mutex_unlock(&xgl_switch_mutex);
+    return NULL;
+}
+
+int XGL_SMPSwitchActive(void)
+{
+    return xgl_switch_active;
+}
+
+int XGL_SMPSwitch(void (*function)(void))
+{
+    if (!xgl_switch_active || !function) return 0;
+    pthread_mutex_lock(&xgl_switch_mutex);
+    if (xgl_switch_busy) {
+        pthread_mutex_unlock(&xgl_switch_mutex);
+        return 0;
+    }
+    xgl_switch_busy = 1;
+    xgl_switch_function = function;
+    pthread_cond_signal(&xgl_switch_work);
+    pthread_mutex_unlock(&xgl_switch_mutex);
+    return 1;
+}
+
+int XGL_SMPSwitchBusy(void)
+{
+    int busy;
+    if (!xgl_switch_active) return 0;
+    pthread_mutex_lock(&xgl_switch_mutex);
+    busy = xgl_switch_busy;
+    pthread_mutex_unlock(&xgl_switch_mutex);
+    return busy;
+}
+
+void XGL_SMPSwitchWait(void)
+{
+    if (!xgl_switch_active) return;
+    pthread_mutex_lock(&xgl_switch_mutex);
+    while (xgl_switch_busy) pthread_cond_wait(&xgl_switch_done, &xgl_switch_mutex);
+    pthread_mutex_unlock(&xgl_switch_mutex);
+}
+
+static void xgl_switch_stop_thread(void)
+{
+    /* The call in progress, if any, is finished first. */
+    pthread_mutex_lock(&xgl_switch_mutex);
+    xgl_switch_stop = 1;
+    pthread_cond_signal(&xgl_switch_work);
+    pthread_mutex_unlock(&xgl_switch_mutex);
+    pthread_join(xgl_switch_thread, NULL);
+    xgl_switch_active = 0;
+}
+
+/* Start or stop the switch thread as the setting stands. */
+static void xgl_switch_apply(void)
+{
+    pthread_attr_t attributes;
+    int wanted, error;
+    wanted = xgl_swapthread.value != 0;
+    if (wanted == xgl_switch_applied) return;
+    xgl_switch_applied = wanted;
+    xgl_switch_error = 0;
+    if (!wanted) {
+        if (xgl_switch_active) xgl_switch_stop_thread();
+        return;
+    }
+    if (xgl_switch_active) return;
+    error = pthread_attr_init(&attributes);
+    if (!error) {
+#if defined(__sun) || defined(__sun__)
+        /* Its own LWP: Solaris 2.6 would otherwise not run it while the
+         * main thread computes. */
+        error = pthread_attr_setscope(&attributes, PTHREAD_SCOPE_SYSTEM);
+#endif
+        if (!error) {
+            xgl_switch_stop = 0;
+            xgl_switch_busy = 0;
+            xgl_switch_function = NULL;
+            error = pthread_create(&xgl_switch_thread, &attributes, xgl_switch_main, NULL);
+        }
+        pthread_attr_destroy(&attributes);
+    }
+    xgl_switch_active = !error;
+    xgl_switch_error = error;
+}
+
+static void xgl_switch_report(void)
+{
+    if (xgl_switch_applied == xgl_switch_reported) return;
+    xgl_switch_reported = xgl_switch_applied;
+    if (xgl_switch_error)
+        Con_SafePrintf("XGL buffer switch thread startup failed: %s\n", strerror(xgl_switch_error));
+    Con_SafePrintf("XGL buffer switch: %s\n",
+                   xgl_switch_active ? "on a thread of its own" : "on the main thread");
+}
+
 static void *xgl_smp_worker_main(void *unused)
 {
     xgl_smp_job_t job;
@@ -178,6 +304,7 @@ static void xgl_smp_apply(int mode)
 void XGL_SMPPrepare(void)
 {
     if (!xgl_smp_initialized) return;
+    xgl_switch_apply();
     xgl_smp_apply(xgl_smp_mode());
 }
 
@@ -186,6 +313,8 @@ void XGL_SMPUpdate(void)
     const char *name, *status;
     int mode;
     if (!xgl_smp_initialized) return;
+    xgl_switch_apply();
+    xgl_switch_report();
     mode = xgl_smp_mode();
     xgl_smp_apply(mode);
     if (mode == xgl_smp_reported_mode) return;
@@ -208,12 +337,15 @@ void XGL_SMPInit(void)
     if (xgl_smp_initialized) return;
     if (!xgl_smp_registered) {
         Cvar_RegisterVariable(&xgl_smp);
+        Cvar_RegisterVariable(&xgl_swapthread);
         xgl_smp_registered = 1;
     }
     xgl_smp_online = sysconf(_SC_NPROCESSORS_ONLN);
     xgl_smp_main = pthread_self();
     xgl_smp_main_known = 1;
     xgl_smp_applied_mode = xgl_smp_reported_mode = -2;
+    xgl_switch_applied = xgl_switch_reported = -1;
+    xgl_switch_error = 0;
     xgl_smp_start_error = 0;
     xgl_smp_initialized = 1;
     /* The mode is taken up by the first XGL_SMPPrepare or XGL_SMPUpdate and
@@ -225,6 +357,7 @@ void XGL_SMPInit(void)
 void XGL_SMPShutdown(void)
 {
     if (xgl_smp_active) xgl_smp_stop_worker();
+    if (xgl_switch_active) xgl_switch_stop_thread();
     xgl_smp_initialized = 0;
 }
 

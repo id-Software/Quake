@@ -202,6 +202,40 @@ with a native build and game run on the target Sun, including map startup,
 gameplay, audio, fonts, lighting, and transparency. No game assets are bundled
 with the host checks, and host test results do not establish hardware FPS.
 
+## Compare the buffer switch on and off its own thread
+
+Since XGLQuake 0.1.26 a thread of its own makes the buffer switch that ends
+each frame (`xgl_swapthread`, 1 by default; see
+[the buffer switch thread](render.md#the-buffer-switch-thread)). It has been
+checked on a development host only, against stand-ins for XGL and X. On the
+Sun, start with a short run and watch it:
+
+```sh
+./xglquake -winsize 320 240 +_snd_mixahead 0.3 +xgl_profile 0 +timedemo demo1 > demo1-swapthread.log 2>&1
+```
+
+The log should have the line `XGL buffer switch: on a thread of its own` and
+no `XGL error`. On the screen, look for anything that was not there before:
+a frame shown twice or out of order, tearing, a status bar or console that
+flickers, text missing for a frame. Then the same with the switch on the
+main thread, which draws exactly as 0.1.25 did:
+
+```sh
+./xglquake -winsize 320 240 +_snd_mixahead 0.3 +xgl_swapthread 0 +xgl_profile 0 +timedemo demo1 > demo1-swapmain.log 2>&1
+```
+
+Compare the two frame rates. For where the time went, repeat both with
+`+xgl_profile 1` and other log names: with the thread, `swap` is only the
+time the main thread waited for it.
+
+Play a map as well, with the mouse: keys, mouse buttons and turning should
+feel as before, the console and menus should open and close, and resizing
+the window from the video menu should work.
+
+The game saves `xgl_swapthread` in `config.cfg`. After a run with
+`+xgl_swapthread 0`, give `+xgl_swapthread 1` once, or enter
+`xgl_swapthread 1` at the console, to have the default back.
+
 ## Compare single-CPU and SMP rendering on the Sun ZX
 
 On the dual-processor machine, run the same executable from the directory

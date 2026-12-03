@@ -136,7 +136,8 @@ static void XGL_Quality_f (void)
  * and is easily forgotten. */
 static const char *const xgl_saved_settings[] = {
     "xgl_smp", "xgl_alias_subdivide", "xgl_entity_triangles", "xgl_sprite_cells",
-    "xgl_hudpieces", "xgl_playercolors", "xgl_ambient", "xgl_maxlights"
+    "xgl_hudpieces", "xgl_playercolors", "xgl_ambient", "xgl_maxlights",
+    "xgl_swapthread"
 };
 #define XGL_SAVED_SETTINGS ((int)(sizeof(xgl_saved_settings) / sizeof(xgl_saved_settings[0])))
 static float xgl_saved_defaults[XGL_SAVED_SETTINGS];
