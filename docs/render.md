@@ -786,8 +786,10 @@ While the main thread draws the world, the worker places each model's points
 from its pose, works out their light and prepares gamma-adjusted colors. When the
 main thread reaches the models it runs any jobs the worker has not started,
 waits for the one in progress, and submits the results to XGL in drawing
-order. Models with cold caches and the view weapon use the serial path. If
-the worker fails to start, the renderer reports the failure and continues
+order. The weapon in hand is prepared the same way, after the other models,
+and drawn last (from XGLQuake 0.1.27; before that the main thread prepared
+it). Models with cold caches use the serial path, and so does the weapon if
+its cache is cold or the frame has no room left. If the worker fails to start, the renderer reports the failure and continues
 serially.
 
 Up to 32 models and 16,380 output vertices per frame are prepared this way,

@@ -223,7 +223,7 @@ started, however many processors there are, and it does three things:
 
 - shares the work of loading a map: finding shapes in wall textures and
   fitting model colors to skins;
-- prepares models (triangle preparation) while the main thread draws the
+- prepares models and the weapon in hand (triangle preparation) while the main thread draws the
   world;
 - builds the detailed and cut wall meshes, so that walls coming into view
   need not wait for the main thread to get to them.

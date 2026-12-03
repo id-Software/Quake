@@ -197,6 +197,8 @@ typedef struct {
 #define XGL_ALIAS_FRAME_JOBS 32
 #define XGL_ALIAS_FRAME_CORNERS 16380
 #define XGL_ALIAS_FRAME_STRIPS 4096
+/* The view weapon's place among the visible models: after the last. */
+#define XGL_ALIAS_WEAPON_JOB MAX_VISEDICTS
 typedef struct {
     int visible_index, lit, triangles, count;
     /* With strips above zero the output begins with that many strips, of
@@ -208,6 +210,10 @@ typedef struct {
     float light;
     xgl_alias_shade_t shade;
     vec3_t scale, scale_origin, forward, right, up, origin;
+    /* The view weapon is drawn nearer the eye by this factor; 1 for every
+     * other model. */
+    float shrink;
+    vec3_t eye;
     const trivertx_t *pose;
     const xgl_alias_topology_t *topology;
     const xgl_alias_cache_t *colors;
@@ -221,6 +227,8 @@ typedef struct {
 typedef struct {
     xgl_alias_job_t jobs[XGL_ALIAS_FRAME_JOBS];
     int job_count, pose_count, corner_count, length_count, pending;
+    /* Which job is the view weapon's; negative if none is. */
+    int weapon_job;
     unsigned short lengths[XGL_ALIAS_FRAME_STRIPS];
     byte palette[768];
     float gamma[256];
@@ -260,6 +268,7 @@ void XGL_AliasFinishFrame(void)
     xgl_alias_planned = 0;
     if (xgl_alias_frame) {
         xgl_alias_frame->job_count = 0;
+        xgl_alias_frame->weapon_job = -1;
         xgl_alias_frame->pose_count = 0;
         xgl_alias_frame->corner_count = 0;
         xgl_alias_frame->length_count = 0;
@@ -1726,6 +1735,17 @@ static void XGL_EmitAliasPose(xgl_alias_topology_t *topology,
     }
 }
 
+/* The view weapon is shrunk toward the eye: the same image, but nearer
+ * than any world geometry, so it needs no depth clear of its own. */
+static void XGL_ShrinkAliasPose(xgl_alias_work_vertex_t *work, int count, const vec3_t eye,
+                                float shrink)
+{
+    int i, j;
+    for (i = 0; i < count; ++i)
+        for (j = 0; j < 3; ++j)
+            work[i].position[j] = eye[j] + (work[i].position[j] - eye[j]) * shrink;
+}
+
 static void XGL_RunAliasJob(void *argument)
 {
     xgl_alias_job_t *job;
@@ -1736,6 +1756,8 @@ static void XGL_RunAliasJob(void *argument)
     memset(cursor.valid, 0, sizeof(cursor.valid));
     XGL_PrepareAliasPose(job->scale, job->scale_origin, job->pose, job->topology,
                          job->forward, job->right, job->up, job->origin, &job->shade, job->work);
+    if (job->shrink != 1)
+        XGL_ShrinkAliasPose(job->work, job->topology->point_count, job->eye, job->shrink);
     if (job->strips > 0) {
         /* The strips one after another, then the triangles left over. */
         XGL_CopyAliasPoints(job, &cursor, 0, job->strip_points,
@@ -1970,7 +1992,7 @@ static void XGL_SubmitAliasJob(int visible_index, const entity_t *entity, const 
                                const trivertx_t *pose, xgl_alias_topology_t *topology,
                                const xgl_alias_cache_t *colors, const vec3_t forward,
                                const vec3_t right, const vec3_t up, float light, int lit,
-                               const xgl_alias_shade_t *shade)
+                               const xgl_alias_shade_t *shade, float shrink)
 {
     xgl_alias_job_t *job;
     int corners;
@@ -1985,6 +2007,8 @@ static void XGL_SubmitAliasJob(int visible_index, const entity_t *entity, const 
     VectorCopy(forward, job->forward);
     VectorCopy(right, job->right);
     VectorCopy(up, job->up);
+    job->shrink = shrink;
+    VectorCopy(r_origin, job->eye);
     memcpy(xgl_alias_frame->poses + xgl_alias_frame->pose_count, pose,
            header->poseverts * sizeof(*pose));
     job->pose = xgl_alias_frame->poses + xgl_alias_frame->pose_count;
@@ -2009,6 +2033,8 @@ static void XGL_SubmitAliasJob(int visible_index, const entity_t *entity, const 
     job->count = corners;
     job->output = xgl_alias_frame->output + xgl_alias_frame->corner_count;
     if (XGL_SMPSubmit(XGL_RunAliasJob, job)) {
+        if (visible_index == XGL_ALIAS_WEAPON_JOB)
+            xgl_alias_frame->weapon_job = xgl_alias_frame->job_count;
         ++xgl_alias_frame->job_count;
         xgl_alias_frame->length_count += job->strips;
         xgl_alias_frame->corner_count += corners;
@@ -2078,8 +2104,7 @@ static int XGL_ProcessAlias(entity_t *entity, int visible_index, int planned)
     int i, j, frame, posenum, animation, skin, material, count, fan, consumed, depth, lit;
     int light_value, vertex;
     if (planned == XGL_ALIAS_UNPLANNED && XGL_AliasCulled(entity)) return 1;
-    /* The view weapon is shrunk toward the eye: the same image, but nearer
-     * than any world geometry, so it needs no depth clear of its own. */
+    /* See XGL_ShrinkAliasPose. */
     shrink = entity == &cl.viewent ? XGL_VIEWMODEL_SCALE : 1;
     /* A sound cache miss can move or evict Quake alias-cache allocations.
      * Service audio before acquiring pointers, then defer mixer calls until
@@ -2152,7 +2177,7 @@ static int XGL_ProcessAlias(entity_t *entity, int visible_index, int planned)
     if (shade.mode != XGL_SHADE_NATIVE) lit = 0;
     if (visible_index >= 0) {
         XGL_SubmitAliasJob(visible_index, entity, header, pose, topology, draw.cache,
-                           forward, right, up, light, lit, &shade);
+                           forward, right, up, light, lit, &shade, shrink);
         XGL_AudioUnlock();
         return 1;
     }
@@ -2174,10 +2199,7 @@ static int XGL_ProcessAlias(entity_t *entity, int visible_index, int planned)
                              forward, right, up, entity->origin, &shade, xgl_alias_work);
         XGL_ProfileCount(XGL_PROFILE_ALIAS_POINTS, (unsigned long)topology->point_count);
         if (shrink != 1)
-            for (i = 0; i < topology->point_count; ++i)
-                for (j = 0; j < 3; ++j)
-                    xgl_alias_work[i].position[j] = r_origin[j] +
-                        (xgl_alias_work[i].position[j] - r_origin[j]) * shrink;
+            XGL_ShrinkAliasPose(xgl_alias_work, topology->point_count, r_origin, shrink);
         XGL_ProfileAdd(XGL_PROFILE_ALIAS_TRANSFORM, transform_start);
     }
     XGL_ProfileAdd(XGL_PROFILE_ALIAS_PREPARE, prepare_start);
@@ -2326,6 +2348,14 @@ static int XGL_AliasPassEntity(int pass, int index)
     return (pass == 0) == flame;
 }
 
+/* Whether the weapon in the player's hand is drawn this frame. */
+static int XGL_ViewModelDrawn(void)
+{
+    return r_drawviewmodel.value && r_drawentities.value && !chase_active.value &&
+           !(cl.items & IT_INVISIBILITY) && cl.stats[STAT_HEALTH] > 0 &&
+           cl.viewent.model && cl.viewent.model->type == mod_alias;
+}
+
 void XGL_AliasPrepareFrame(void)
 {
     int i, pass;
@@ -2334,6 +2364,7 @@ void XGL_AliasPrepareFrame(void)
         xgl_alias_frame = (xgl_alias_frame_t *)malloc(sizeof(*xgl_alias_frame));
         if (!xgl_alias_frame) return;
         xgl_alias_frame->pending = xgl_alias_frame->job_count = 0;
+        xgl_alias_frame->weapon_job = -1;
         xgl_alias_frame->pose_count = xgl_alias_frame->corner_count = 0;
         xgl_alias_frame->length_count = 0;
         /* Every record handed to the device has been written in full; this
@@ -2350,6 +2381,9 @@ void XGL_AliasPrepareFrame(void)
         for (i = 0; i < cl_numvisedicts && xgl_alias_frame->job_count < XGL_ALIAS_FRAME_JOBS; ++i)
             if (XGL_AliasPassEntity(pass, i) && xgl_alias_plan[i] >= 0)
                 XGL_ProcessAlias(cl_visedicts[i], i, xgl_alias_plan[i] & 3);
+    /* The weapon in hand is drawn after them all, and prepared so too. */
+    if (xgl_alias_frame->job_count < XGL_ALIAS_FRAME_JOBS && XGL_ViewModelDrawn())
+        XGL_ProcessAlias(&cl.viewent, XGL_ALIAS_WEAPON_JOB, XGL_ALIAS_UNPLANNED);
 }
 
 static mspriteframe_t *XGL_SpriteFrame(entity_t *entity, msprite_t *sprite)
@@ -2507,12 +2541,31 @@ void XGL_DrawSprites(void)
     }
 }
 
+/* Hands the device what a job has prepared. */
+static void XGL_DrawAliasJob(const xgl_alias_job_t *job)
+{
+    const xgl_color_vertex_t *points;
+    int j;
+    if (job->strips > 0) {
+        points = (const xgl_color_vertex_t *)job->output;
+        for (j = 0; j < job->strips; ++j) {
+            XGL_DrawColorStrip(points, job->lengths[j], 1, 1);
+            points += job->lengths[j];
+        }
+        if (job->count > job->strip_points)
+            XGL_DrawColorTriangles(points, job->count - job->strip_points, 1, 1);
+    } else if (job->shade.mode == XGL_SHADE_NATIVE)
+        XGL_DrawNativeTriangles((const xgl_native_vertex_t *)job->output,
+                                job->count, job->lit, 1, 1);
+    else XGL_DrawColorTriangles((const xgl_color_vertex_t *)job->output, job->count, 1, 1);
+    c_alias_polys += job->triangles;
+}
+
 void XGL_DrawAliasEntities(void)
 {
     xgl_profile_draw_scope_t profile;
     xgl_alias_job_t *job;
-    const xgl_color_vertex_t *points;
-    int i, j, pass, next_job, plan;
+    int i, pass, next_job, plan;
     /* Hit probes never allocate or evict. Fence before normal serial cache
      * accesses by later/fallback draws and before reading worker output. */
     XGL_JoinAliasJobs();
@@ -2532,20 +2585,7 @@ void XGL_DrawAliasEntities(void)
             job = xgl_alias_frame && next_job < xgl_alias_frame->job_count ?
                 &xgl_alias_frame->jobs[next_job] : NULL;
             if (plan >= 0 && job && job->visible_index == i) {
-                if (job->strips > 0) {
-                    points = (const xgl_color_vertex_t *)job->output;
-                    for (j = 0; j < job->strips; ++j) {
-                        XGL_DrawColorStrip(points, job->lengths[j], 1, 1);
-                        points += job->lengths[j];
-                    }
-                    if (job->count > job->strip_points)
-                        XGL_DrawColorTriangles(points, job->count - job->strip_points, 1, 1);
-                } else if (job->shade.mode == XGL_SHADE_NATIVE)
-                    XGL_DrawNativeTriangles((const xgl_native_vertex_t *)job->output,
-                                            job->count, job->lit, 1, 1);
-                else XGL_DrawColorTriangles((const xgl_color_vertex_t *)job->output,
-                                            job->count, 1, 1);
-                c_alias_polys += job->triangles;
+                XGL_DrawAliasJob(job);
                 ++next_job;
             } else if (plan >= 0) XGL_ProcessAlias(currententity, -1, plan & 3);
             XGL_ProfileDrawEnd(&profile, XGL_PROFILE_DRAW_ALIAS);
@@ -2556,15 +2596,21 @@ void XGL_DrawAliasEntities(void)
 
 void XGL_DrawViewModel(void)
 {
-    xgl_profile_draw_scope_t profile;
-    if (!r_drawviewmodel.value || !r_drawentities.value || chase_active.value ||
-        (cl.items & IT_INVISIBILITY) || cl.stats[STAT_HEALTH] <= 0 ||
-        !cl.viewent.model || cl.viewent.model->type != mod_alias) return;
+    xgl_profile_draw_scope_t profile, output;
+    if (!XGL_ViewModelDrawn()) return;
+    /* Before the worker's output is read, or the caches used here. */
+    XGL_JoinAliasJobs();
     currententity = &cl.viewent;
-    /* The weapon joins the other models' batch. XGL_ProcessAlias draws it
-     * shrunk toward the eye, in front of the world by depth alone, so the
-     * frame needs no second depth clear or completion wait. */
+    /* The weapon joins the other models' batch. It is drawn shrunk toward
+     * the eye, in front of the world by depth alone, so the frame needs no
+     * second depth clear or completion wait. */
     XGL_ProfileDrawBegin(&profile);
-    XGL_DrawAlias(currententity);
+    if (xgl_alias_frame && xgl_alias_frame->weapon_job >= 0 &&
+        xgl_alias_frame->weapon_job < xgl_alias_frame->job_count) {
+        /* Prepared with the other models: see XGL_AliasPrepareFrame. */
+        XGL_ProfileDrawBegin(&output);
+        XGL_DrawAliasJob(&xgl_alias_frame->jobs[xgl_alias_frame->weapon_job]);
+        XGL_ProfileDrawEnd(&output, XGL_PROFILE_DRAW_WEAPON_OUTPUT);
+    } else XGL_DrawAlias(currententity);
     XGL_ProfileDrawEnd(&profile, XGL_PROFILE_DRAW_WEAPON_DRAW);
 }

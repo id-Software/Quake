@@ -2706,6 +2706,97 @@ static void test_smp_alias_frame(void)
     cl_numvisedicts = 0;
 }
 
+/* With a worker the view weapon is prepared with the other models and
+ * drawn from what the worker made: the same records as without one, the
+ * shrink toward the eye included, at each depth of subdivision. Without
+ * room in the queue, or while the weapon may not be drawn, it is as before. */
+static void test_smp_view_weapon(void)
+{
+    xgl_vertex_t expected[192];
+    aliashdr_t *header;
+    trivertx_t *pose;
+    int i, count, depth, limit, serial_polys;
+
+    for (depth = 0; depth <= 1; ++depth) {
+        reset_test();
+        header = make_alias(6);
+        header->frames[0].numposes = 1;
+        header->scale[0] = .3f;
+        header->scale_origin[0] = 5;
+        pose = (trivertx_t *)((byte *)header + header->posedata);
+        for (i = 0; i < header->poseverts; ++i) {
+            pose[i].v[0] = (byte)(2 + 3 * i);
+            pose[i].v[1] = (byte)(i * i);
+            pose[i].lightnormalindex = (byte)(i * 23);
+        }
+        cl.viewent = cl_entities[1];
+        cl.viewent.colormap = vid.colormap;
+        cl.viewent.origin[0] = 100; cl.viewent.origin[1] = -50; cl.viewent.origin[2] = 20;
+        cl.viewent.angles[YAW] = 30; cl.viewent.angles[PITCH] = 11;
+        r_origin[0] = 96; r_origin[1] = -48; r_origin[2] = 42;
+        cl.stats[STAT_HEALTH] = 100;
+        xgl_weapon_subdivide.value = (float)depth;
+        test_light = 83;
+        test_gamma = 1; /* Serial and worker paths then share one gamma table. */
+        for (i = 0; i < 256; ++i) gamma_output[i] = (float)(255 - i) / 255.0f;
+        /* Warm the caches, then take the serial reference. */
+        for (i = 0; i < 3; ++i) {
+            captured_count = 0;
+            c_alias_polys = 0;
+            XGL_DrawViewModel();
+        }
+        count = captured_count;
+        serial_polys = c_alias_polys;
+        assert(count > 0 && count <= 192 && serial_polys == header->numtris);
+        memcpy(expected, captured, count * sizeof(*expected));
+
+        smp_active = 1;
+        for (limit = 0; limit <= 1; ++limit) {
+            smp_limit = limit;
+            captured_count = executed_jobs = 0;
+            c_alias_polys = 0;
+            memset(profile_draw_calls, 0, sizeof(profile_draw_calls));
+            XGL_AliasPrepareFrame();
+            assert(pending_jobs == limit);
+            /* The eye may not be read again once the job is queued. */
+            r_origin[0] += 1000;
+            draw_entities();
+            XGL_DrawViewModel();
+            r_origin[0] -= 1000;
+            if (limit) compare_capture(expected, count);
+            assert(executed_jobs == limit && c_alias_polys == serial_polys);
+            assert(profile_draw_calls[XGL_PROFILE_DRAW_WEAPON_DRAW] == 1);
+            assert(profile_draw_calls[XGL_PROFILE_DRAW_WEAPON_OUTPUT] == 1);
+            assert(profile_draw_calls[XGL_PROFILE_DRAW_ALIAS] == 0 && !profile_draw_active);
+            XGL_AliasFinishFrame();
+            /* Nothing is left of the job for the next frame's weapon. */
+            captured_count = 0;
+            smp_active = 0;
+            XGL_DrawViewModel();
+            smp_active = 1;
+            compare_capture(expected, count);
+        }
+        /* No job for a weapon that is not to be drawn. */
+        smp_limit = 1;
+        cl.items = IT_INVISIBILITY;
+        XGL_AliasPrepareFrame();
+        assert(!pending_jobs);
+        captured_count = 0;
+        XGL_DrawViewModel();
+        assert(!captured_count);
+        XGL_AliasFinishFrame();
+        cl.items = 0;
+        r_drawviewmodel.value = 0;
+        XGL_AliasPrepareFrame();
+        assert(!pending_jobs);
+        XGL_AliasFinishFrame();
+        r_drawviewmodel.value = 1;
+        smp_active = 0;
+    }
+    cl.viewent.model = NULL;
+    cl.stats[STAT_HEALTH] = 0;
+}
+
 /* A sheet of quads, every quad a command of its own: a fan of two
  * triangles. As loaded models do, it can say after its commands which
  * command vertices are one model vertex, in two lists: by place on the skin
@@ -2961,6 +3052,7 @@ int main(void)
     test_alias_direct_partial_batches();
     test_alias_audio_lock_cleanup();
     test_smp_alias_frame();
+    test_smp_view_weapon();
     test_alias_identity_fast_path();
     test_alias_state_order();
     test_alias_allowance_nearest_first();
