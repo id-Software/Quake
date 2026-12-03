@@ -245,8 +245,13 @@ void xgl_context_flush(Xgl_ctx context, Xgl_flush_action action)
 {
     int i;
     native_call();
-    assert(action == XGL_FLUSH_SYNCHRONIZE);
+    assert(action == XGL_FLUSH_SYNCHRONIZE || action == XGL_FLUSH_BUFFERS);
     assert(context == xb.scene || context == xb.ui);
+    if (action == XGL_FLUSH_BUFFERS) {
+        /* Sent on, not waited for. */
+        native_event(context == xb.ui ? 'b' : 'B');
+        return;
+    }
     ++flush_calls;
     native_event(context == xb.ui ? 'f' : 'F');
     if (context == xb.ui) {
@@ -527,6 +532,7 @@ static void reset_backend(void)
     xb.applied_lit = xb.applied_zwrite = xb.applied_mask = -1; xb.applied_opacity = -1;
     xgl_ambient.value = 1; xgl_maxlights.value = 4; r_dynamic.value = 1;
     xgl_lightfalloff.value = 8; xgl_lightrange.value = 2;
+    xgl_uiwait.value = 1;
     switch_sets = ambient_sets = 0;
     memset(switches, 0, sizeof(switches));
     for (i = 0; i < 95; ++i) xb.glyphs[i][0] = (char)(i + 32);
@@ -1600,6 +1606,92 @@ static const char *events_since(int mark)
  * (every mock checks), and the next frame's clear, camera and lights put off
  * until its first drawing call so that the frame's computing overlaps the
  * wait for the retrace. */
+/* xgl_uiwait 0 leaves out the main thread's waits for the device within a
+ * frame whose switch its own thread makes: each context's output is sent on
+ * before the other's follows, in the order it was drawn, and the one wait
+ * left is the one after the switch. Without the thread, and wherever the
+ * frame's picture is read or its window changed, the waits are as ever. */
+static void test_ui_wait(void)
+{
+    xgl_vertex_t raw[3];
+    int mark, waits;
+    reset_backend();
+    memset(raw, 0, sizeof(raw));
+    xgl_uiwait.value = 1;
+    thread_on = 1;
+    /* As it was: a wait after the scene and one after the text. */
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "CGFTf") && thread_busy);
+    retrace();
+
+    xgl_uiwait.value = 0;
+    mark = native_event_count;
+    waits = profile_counts[XGL_PROFILE_WAIT_CALLS];
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    assert(xb.scene_pending == 2);
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    XGL_EndFrame();
+    /* The wait after the last switch, then none: scene sent on once, then
+     * the text, sent on before the switch is handed over. */
+    assert(!strcmp(events_since(mark), "FCGBTb") && thread_busy && !xb.ui_pending);
+    assert(profile_counts[XGL_PROFILE_WAIT_CALLS] == waits + 1);
+    /* The switch is waited for afterwards as before. */
+    mark = native_event_count;
+    XGLB_SwitchFinish();
+    assert(!strcmp(events_since(mark), "SF") && !xb.scene_pending);
+
+    /* A frame without text makes no wait and sends the scene on once. */
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "CGB") && thread_busy);
+    XGLB_SwitchFinish();
+
+    /* More of the scene after the text is sent on again before the switch. */
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "CGBTbGB") && thread_busy);
+    XGLB_SwitchFinish();
+
+    /* A resized window (and a screenshot, by the same calls) waits for
+     * everything first. */
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    XGLB_Resize(xb.width, xb.height);
+    assert(!strncmp(events_since(mark), "CGBTfF", 6));
+    XGL_EndFrame();
+    XGLB_SwitchFinish();
+
+    /* Without the thread the setting changes nothing. */
+    thread_on = 0;
+    mark = native_event_count;
+    XGL_BeginFrame(); XGL_BeginScene();
+    XGL_DrawTriangles(raw, 3, 0, 1, 1);
+    XGL_EndScene();
+    XGL_UIText(0, 0, "H", 2, 8, 8);
+    XGL_EndFrame();
+    assert(!strcmp(events_since(mark), "CGFTfSF"));
+    xgl_uiwait.value = 1;
+}
+
 static void test_switch_thread(void)
 {
     xgl_vertex_t raw[3];
@@ -1996,6 +2088,7 @@ int main(void)
     test_completion_and_attribute_reuse();
     test_point_light_selection();
     test_switch_thread();
+    test_ui_wait();
     test_error_diagnostics();
     puts("XGL backend contracts passed (API state/matrices; no device rendering)");
     return 0;

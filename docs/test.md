@@ -236,6 +236,27 @@ The game saves `xgl_swapthread` in `config.cfg`. After a run with
 `+xgl_swapthread 0`, give `+xgl_swapthread 1` once, or enter
 `xgl_swapthread 1` at the console, to have the default back.
 
+### Without the waits within a frame: `xgl_uiwait 0`
+
+From XGLQuake 0.1.28. The setting is described under
+[the buffer switch thread](render.md#the-buffer-switch-thread); it is not
+saved, so it has to be given with each run. First look at the picture, for
+a minute or so of play:
+
+```sh
+./xglquake -winsize 320 240 +xgl_uiwait 0 +map e1m1
+```
+
+Pick something up and look at the message at the top, the status bar as its
+numbers change, the console (pull it down and type) and the menus. Text
+that is missing, cut off, flickering or drawn over by the scene means the
+ZX does not keep the order, and the setting is to stay at 1. If all is as
+it should be, time it against the run without the option:
+
+```sh
+./xglquake -winsize 320 240 +_snd_mixahead 0.3 +xgl_uiwait 0 +xgl_profile 0 +timedemo demo1 > demo1-uiwait0.log 2>&1
+```
+
 ### Measured: XGLQuake 0.1.26
 
 Runs of 3 December 2026 on the SPARCstation 10 with two 60 MHz SM61s and the

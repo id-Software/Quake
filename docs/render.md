@@ -88,6 +88,7 @@ what limits `ultra`.
 | `xgl_keepbar` | -1 | Leave an unchanged status bar in place instead of clearing and redrawing it: -1 in small windows only, 0 never, 1 whenever possible. |
 | `xgl_smp` | -1 | Worker thread on a second processor, which prepares models, shares the work of loading a map and builds wall meshes: -1 or `auto` automatic, 0 or `off`, 1 or `on`. See [multiprocessor rendering](#multiprocessor-rendering). |
 | `xgl_swapthread` | 1 | Make the buffer switch on a thread of its own, so that the next frame's computing overlaps the wait for the retrace; 0 makes it on the main thread, as before 0.1.26. See [the buffer switch thread](#the-buffer-switch-thread). |
+| `xgl_uiwait` | 1 | 1: the main thread waits for the ZX to complete the scene before anything is drawn over it, and to complete the text and status bar before the buffer switch. 0, only with the switch on its own thread: it waits for neither and leaves the order of the drawing to the device. An experiment, not saved in `config.cfg`. See [the buffer switch thread](#the-buffer-switch-thread). |
 | `xgl_profile` | 0 | 1 reports graphics timings and native call counts; 2 adds preparation and cache detail. Output goes to the terminal once per second. |
 | `_snd_mixahead` | 0.3 | Audio lookahead in seconds for XGL; an existing archived value overrides this default. |
 | `r_wateralpha` | 1 | Water opacity; values below 1 request native blending. |
@@ -890,6 +891,17 @@ The mode is reported in one `XGL buffer switch:` line.
   arrives during the wait is read at the end of that frame.
 - The profile's `swap` time is the time the main thread spent waiting for
   the switch thread, which is what the switch still costs a frame.
+- `xgl_uiwait 0` (from XGLQuake 0.1.28, an experiment) leaves out the waits
+  the main thread makes within a frame: one for the device to complete the
+  scene, in every frame, before text or the status bar is drawn over it,
+  and one after those, in the frames that have any, before the switch.
+  Each context's output is still sent on to the device (a flush that does
+  not wait) before the other's follows, so the device has it all in the
+  order it was drawn, and the switch, which cannot return before the device
+  has drawn what was sent before it, is waited for as before. Whether the
+  ZX keeps that order has to be seen on the hardware: if it does not, text
+  would be missing or drawn over. The default, 1, is the behavior up to
+  0.1.27. Without the switch thread the setting changes nothing.
 - `xgl_swapthread 0` makes the switch on the main thread, with the frame
   start sent at once: the sequence of XGL calls of 0.1.25 and before.
 
