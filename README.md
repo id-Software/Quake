@@ -210,6 +210,12 @@ default 0.3-second lookahead trades some sound latency for tolerance of long
 frames. A single blocking graphics call longer than the queued audio can
 still cause a gap; this is not an independent audio thread.
 
+### SMP
+
+Multiple processors are used by default if detected. This may be disabled by
+`+xgl_smp on` and forced by `+xgl_smp off`. This offers a modest benefit to
+both load time (finding shapes in wall textures) and render time (triangle preparation).
+
 ## More documentation
 
 - [Rendering and tuning](docs/render.md): how the renderer works and every setting.
