@@ -502,6 +502,8 @@ static int make_cases(xb_case *cases)
     c->work = XB_SWAP; c->probe = XB_PROBE_SWAP;
     c = add_case(cases, &n, "probe/swap/busy-6ms");
     c->work = XB_SWAP; c->probe = XB_PROBE_SWAP; c->probe_busy = .006;
+    c = add_case(cases, &n, "probe/swap/thread");
+    c->work = XB_SWAP; c->probe = XB_PROBE_SWAP_THREAD;
     return n;
 }
 
@@ -562,10 +564,12 @@ static int select_cases(const xb_case *cases, int count, const xb_options *o, in
     n = 0;
     if (o->filter || o->profile == XB_EXTRALONG) {
         /* Native texture mapping ran in software on the Sun ZX, at seconds
-         * per frame. It stays in the registry but runs only when named. */
+         * per frame. It stays in the registry but runs only when named. So
+         * does the threaded switch probe, which needs an XB_THREADS build. */
         for (i = 0; i < count; ++i)
             if (o->filter ? filter_matches(cases[i].name, o->filter) :
-                            cases[i].texture_filter == XB_TEXTURE_OFF) order[n++] = i;
+                            (cases[i].texture_filter == XB_TEXTURE_OFF &&
+                             cases[i].probe != XB_PROBE_SWAP_THREAD)) order[n++] = i;
         return n;
     }
     quick_count = (int)(sizeof(quick) / sizeof(quick[0]));

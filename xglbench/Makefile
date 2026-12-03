@@ -16,6 +16,13 @@ API_CPPFLAGS = -D__EXTENSIONS__
 ifdef XB_FBIO
 API_CPPFLAGS += -DXB_FBIO
 endif
+# Optional: XB_THREADS=1 links the thread libraries so that probe/swap/thread
+# can issue a buffer switch from a second thread. The default build has no
+# threads. Run "make clean" when changing this setting.
+ifdef XB_THREADS
+API_CPPFLAGS += -DXB_THREADS -D_REENTRANT
+THREAD_LIBS = -lpthread -lthread
+endif
 XGL_CPPFLAGS = -I$(XGLHOME)/include -I$(OPENWINHOME)/include
 XGL_LDFLAGS = -L$(XGLHOME)/lib -L$(OPENWINHOME)/lib
 XGL_LIBS ?= -lxgl -lX11 -lXext -ldga -ldl -lm
@@ -50,7 +57,7 @@ build/%.o: %.c xglbench.h
 	$(CC) $(CPPFLAGS) $(API_CPPFLAGS) $(XGL_CPPFLAGS) $(CFLAGS) $(LANGFLAGS) $(WARNFLAGS) -c $< -o $@
 
 xglbench: $(NATIVE_OBJS)
-	$(CC) $(LDFLAGS) $(XGL_LDFLAGS) $(XGL_RPATH) -o $@ $(NATIVE_OBJS) $(XGL_LIBS)
+	$(CC) $(LDFLAGS) $(XGL_LDFLAGS) $(XGL_RPATH) -o $@ $(NATIVE_OBJS) $(XGL_LIBS) $(THREAD_LIBS)
 
 build/test_scene: tests/test_scene.c xglbench_scene.c xglbench.h
 	@mkdir -p build
@@ -96,6 +103,8 @@ check: build/test_scene build/test_timer build/test_lighting build/test_watchdog
 syntax-check:
 	$(CC) $(CPPFLAGS) $(API_CPPFLAGS) $(LANGFLAGS) -pedantic -Wall -W -Werror \
 	    -Itests/api_contract -I. -fsyntax-only xglbench_xgl.c
+	$(CC) $(CPPFLAGS) $(API_CPPFLAGS) -DXB_THREADS -D_REENTRANT $(LANGFLAGS) -pedantic -Wall -W -Werror \
+	    -Itests/api_contract -I. -fsyntax-only xglbench_xgl.c
 
 # Modern host with a GNU-compatible linker only; links mock XGL functions.
 # Keep this separate from portable checks and the native Solaris build.
@@ -106,11 +115,21 @@ build/test_native_%: tests/test_native_%.c xglbench_xgl.c xglbench.h \
 	    $(CFLAGS) $(LANGFLAGS) $(WARNFLAGS) -ffunction-sections -fdata-sections \
 	    $(LDFLAGS) -o $@ $< -Wl,--gc-sections -lm
 
-native-contract-check: build/test_native_raster build/test_native_render build/test_native_ui build/test_native_mesh
+# The threaded switch probe, run against mock XGL calls with host threads.
+build/test_native_thread: tests/test_native_thread.c xglbench_xgl.c xglbench.h \
+                          $(wildcard tests/api_contract/X11/*.h) tests/api_contract/xgl/xgl.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(API_CPPFLAGS) -DXB_THREADS -D_REENTRANT -Itests/api_contract -I. \
+	    $(CFLAGS) $(LANGFLAGS) $(WARNFLAGS) -ffunction-sections -fdata-sections \
+	    $(LDFLAGS) -o $@ $< -Wl,--gc-sections -lm -lpthread
+
+native-contract-check: build/test_native_raster build/test_native_render build/test_native_ui build/test_native_mesh \
+                       build/test_native_thread
 	./build/test_native_raster
 	./build/test_native_render
 	./build/test_native_ui
 	./build/test_native_mesh
+	./build/test_native_thread
 
 clean:
 	rm -rf build xglbench

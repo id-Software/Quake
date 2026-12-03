@@ -14,6 +14,9 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef XB_THREADS
+#include <pthread.h>
+#endif
 #ifdef XB_FBIO
 /* Optional Solaris frame-buffer query; never needed for measurements. */
 #include <fcntl.h>
@@ -2911,6 +2914,173 @@ static int probe_mesh(const xb_case *test, char *note, size_t size)
     return !b.errors;
 }
 
+#ifdef XB_THREADS
+/* Can the buffer switch, which waits for the next vertical retrace, be issued
+ * by a second thread while the main thread computes? The main thread makes
+ * every other XGL call and none while the switch is in progress, so XGL calls
+ * never overlap. Built only with XB_THREADS=1; the default build has no
+ * threads. */
+#define XB_SWITCH_LIMIT 2.0  /* seconds before one switch counts as hung */
+#define XB_SWITCH_BUDGET 10.0 /* seconds for the whole probe */
+enum { XB_THREAD_IDLE, XB_THREAD_SWITCH, XB_THREAD_EXIT };
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    int request;
+    volatile int done;
+    double start, end;
+} swap_thread;
+
+static void *swap_thread_main(void *unused)
+{
+    int request;
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&swap_thread.lock);
+        while (swap_thread.request == XB_THREAD_IDLE)
+            pthread_cond_wait(&swap_thread.wake, &swap_thread.lock);
+        request = swap_thread.request;
+        swap_thread.request = XB_THREAD_IDLE;
+        pthread_mutex_unlock(&swap_thread.lock);
+        if (request == XB_THREAD_EXIT) break;
+        swap_thread.start = xb_now();
+        xgl_context_new_frame(b.ctx);
+        swap_thread.end = xb_now();
+        pthread_mutex_lock(&swap_thread.lock);
+        swap_thread.done = 1;
+        pthread_mutex_unlock(&swap_thread.lock);
+    }
+    return NULL;
+}
+
+/* Count on the main thread until the switch thread reports back or the limit
+ * passes. With nothing pending, the same loop gives the undisturbed rate. */
+static unsigned long swap_thread_count(double limit, double *elapsed)
+{
+    unsigned long count;
+    double t0;
+    count = 0;
+    t0 = xb_now();
+    while (!swap_thread.done) {
+        ++count;
+        if (!(count & 0x3ff) && xb_now() - t0 >= limit) break;
+    }
+    *elapsed = xb_now() - t0;
+    return count;
+}
+
+static unsigned long swap_thread_switch(double *elapsed)
+{
+    unsigned long count;
+    int done;
+    pthread_mutex_lock(&swap_thread.lock);
+    swap_thread.done = 0;
+    swap_thread.request = XB_THREAD_SWITCH;
+    pthread_cond_signal(&swap_thread.wake);
+    pthread_mutex_unlock(&swap_thread.lock);
+    count = swap_thread_count(XB_SWITCH_LIMIT, elapsed);
+    pthread_mutex_lock(&swap_thread.lock);
+    done = swap_thread.done;
+    pthread_mutex_unlock(&swap_thread.lock);
+    if (!done) {
+        /* The other thread is still inside XGL: no further XGL call is safe. */
+        fprintf(stderr, "xglbench: a buffer switch issued by a second thread did not "
+                "return within %.0f s; exiting without further XGL calls\n", XB_SWITCH_LIMIT);
+        _exit(1);
+    }
+    return count;
+}
+
+static int probe_swap_thread(char *note, size_t size)
+{
+    static double period[XB_SWAP_SAMPLES], call[XB_SWAP_SAMPLES], wait[XB_SWAP_SAMPLES],
+                  share[XB_SWAP_SAMPLES];
+    pthread_attr_t attributes;
+    pthread_t thread;
+    char text[240];
+    double rate, elapsed, began, t0, t1, previous;
+    unsigned long count;
+    int i, n, switches, error;
+    if (b.buffers < 2) {
+        fail_kind(XB_FAILURE_UNSUPPORTED, "switch probe needs two window buffers");
+        return 0;
+    }
+    for (i = 0; i < 2; ++i) {
+        xb_backend_clear(1, 1);
+        xb_backend_swap();
+    }
+    xb_backend_sync();
+    if (b.errors || xb_cancel_requested()) return 0;
+    swap_thread.request = XB_THREAD_IDLE;
+    swap_thread.done = 0;
+    pthread_mutex_init(&swap_thread.lock, NULL);
+    pthread_cond_init(&swap_thread.wake, NULL);
+    error = pthread_attr_init(&attributes);
+    if (!error) {
+        /* Its own LWP: Solaris 2.6 would otherwise not run a second thread
+         * while the main thread computes. */
+        error = pthread_attr_setscope(&attributes, PTHREAD_SCOPE_SYSTEM);
+        if (!error) error = pthread_create(&thread, &attributes, swap_thread_main, NULL);
+        pthread_attr_destroy(&attributes);
+    }
+    if (error) {
+        pthread_cond_destroy(&swap_thread.wake);
+        pthread_mutex_destroy(&swap_thread.lock);
+        fail_kind(XB_FAILURE_UNSUPPORTED, "the switch thread could not be started");
+        return 0;
+    }
+    rate = 0;
+    for (i = 0; i < 3; ++i) {
+        count = swap_thread_count(.03, &elapsed);
+        if (elapsed > 0 && (double)count / elapsed > rate) rate = (double)count / elapsed;
+    }
+    previous = 0; n = 0; switches = 0;
+    began = xb_now();
+    for (i = 0; i <= XB_SWAP_SAMPLES && xb_now() - began < XB_SWITCH_BUDGET; ++i) {
+        /* The main thread draws between switches, as the game would. */
+        xb_backend_clear(1, 1);
+        xb_backend_sync();
+        if (b.errors || xb_cancel_requested()) break;
+        xgl_object_set(b.ctx, XGL_CTX_NEW_FRAME_ACTION, XGL_CTX_NEW_FRAME_SWITCH_BUFFER, 0);
+        if (b.errors) break;
+        count = swap_thread_switch(&elapsed);
+        ++switches;
+        t0 = xb_now();
+        xgl_context_flush(b.ctx, XGL_FLUSH_SYNCHRONIZE);
+        t1 = xb_now();
+        if (i) {
+            period[n] = swap_thread.start - previous;
+            call[n] = swap_thread.end - swap_thread.start;
+            wait[n] = t1 - t0;
+            share[n] = rate > 0 && elapsed > 0 ? (double)count / (rate * elapsed) : 0;
+            ++n;
+        }
+        previous = swap_thread.start;
+    }
+    pthread_mutex_lock(&swap_thread.lock);
+    swap_thread.request = XB_THREAD_EXIT;
+    pthread_cond_signal(&swap_thread.wake);
+    pthread_mutex_unlock(&swap_thread.lock);
+    pthread_join(thread, NULL);
+    pthread_cond_destroy(&swap_thread.wake);
+    pthread_mutex_destroy(&swap_thread.lock);
+    if (switches & 1) xb_backend_swap(); /* leave the original draw buffer selected */
+    if (b.errors || xb_cancel_requested()) return 0;
+    if (n < 3) {
+        fail("too few buffer switches from a second thread completed in the time allowed");
+        return 0;
+    }
+    probe_sort(period, n); probe_sort(call, n); probe_sort(wait, n); probe_sort(share, n);
+    sprintf(text, "%d switches by a second thread: period med %.2f (min %.2f, max %.2f) ms; "
+            "call med %.2f, wait med %.2f ms; main ran %.0f%% (min %.0f%%) meanwhile; %ld CPUs",
+            n, period[n / 2] * 1000, period[0] * 1000, period[n - 1] * 1000,
+            call[n / 2] * 1000, wait[n / 2] * 1000, share[n / 2] * 100, share[0] * 100,
+            (long)sysconf(_SC_NPROCESSORS_ONLN));
+    copy_text(note, size, text);
+    return 1;
+}
+#endif
+
 static int apply_probe(const xb_case *test, char *note, size_t size)
 {
     char text[160];
@@ -2921,6 +3091,14 @@ static int apply_probe(const xb_case *test, char *note, size_t size)
     case XB_PROBE_PERSIST_DEPTH: return probe_persist(0, note, size);
     case XB_PROBE_PERSIST_VIEWPORT: return probe_persist(1, note, size);
     case XB_PROBE_SWAP: return probe_swap(test->probe_busy, note, size);
+    case XB_PROBE_SWAP_THREAD:
+#ifdef XB_THREADS
+        return probe_swap_thread(note, size);
+#else
+        fail_kind(XB_FAILURE_UNSUPPORTED,
+                  "this build has no threads: rebuild with make XB_THREADS=1");
+        return 0;
+#endif
     case XB_PROBE_MESH: return probe_mesh(test, note, size);
     default: break;
     }

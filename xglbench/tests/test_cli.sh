@@ -75,10 +75,10 @@ fi
 test "$(grep -c . "$test_dir/output")" = 237 || fail "extralong selected the wrong number of cases"
 # Every name contains a slash: this lists the complete registry.
 run_bench -extralong -test / -list >"$test_dir/output" 2>&1
-test "$(grep -c . "$test_dir/output")" = 258 || fail "registry has the wrong number of cases"
+test "$(grep -c . "$test_dir/output")" = 259 || fail "registry has the wrong number of cases"
 grep 'submit/multi_polygon/batch-128' "$test_dir/output" >/dev/null || fail "missing stable case"
 run_bench -extralong -test probe/swap,overhead/swap, -list >"$test_dir/comma" 2>&1
-test "$(grep -c . "$test_dir/comma")" = 3 || fail "comma-separated -test selected the wrong cases"
+test "$(grep -c . "$test_dir/comma")" = 4 || fail "comma-separated -test selected the wrong cases"
 for area in 4 16 64 100 256 1024; do
     grep "area/${area}px" "$test_dir/output" >/dev/null || fail "missing calibrated $area pixel case"
 done
