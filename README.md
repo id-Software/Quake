@@ -149,8 +149,8 @@ change the result, however this stepped behavior is not observed directly in rea
 
 Approximate XGLQuake 0.1.8 - 0.1.18 +timedemo 1 results at medium/normal quality (there was some variance
 between testing parameters in these runs so these aren't all analogous results to each other). This may not reflect
-current performance on the latest build and is for rough comparison only. After 0.1.18 changes to improve
-visual quality cost about 1 FPS on the 60MHz SM61 with ZX graphics.
+current performance on the latest build and is for rough comparison only. There have been modest improvements
+to performance in some circumstances since then.
 
 | Machine | CPU | SMP | Graphics | 320x240 | 640x480 |
 | --- | --- | --- | --- | --- | --- |
