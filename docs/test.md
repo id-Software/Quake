@@ -255,5 +255,40 @@ one processor fills them in over several frames.
 ```
 The profiled single-CPU run of 19 November 2026, made before the changes
 that [Measured on the Sun ZX](hardware.md) led to, recorded 969 frames in
-77.3 seconds (12.5 FPS). Dual-SM61 speedup and the 15 FPS target still
-require hardware measurements.
+77.3 seconds (12.5 FPS).
+
+### Measured with two processors: XGLQuake 0.1.23
+
+Runs of 3 December 2026 on the dual-processor ZX machine (`Sun:LEO`, two
+CPUs online), with the commands above: `demo1` (map `e1m3`), 320×240,
+registered game data, one run of each mode. These figures are for version
+0.1.23; later versions may differ.
+
+| | `xgl_smp 0` | `xgl_smp 1` |
+|---|---|---|
+| Wall textures examined for shapes (72, 19 with shapes) | 4.7 s | 2.4 s |
+| Model colors fitted to skins (70) | 2.9 s | 1.5 s |
+| Both, at map load | 7.6 s | 3.9 s |
+| `timedemo demo1`, 969 frames | 49.3 s, 19.7 FPS | 45.9 s, 21.1 FPS |
+
+- Map loading: the two shared passes took 3.7 s less, about half. The
+  development host had predicted about 40% less.
+- Wall meshes: in a third run with `+xgl_profile 2` (20.5 FPS, 47.2 s; the
+  detailed profile costs some speed), the worker built 1.6 meshes a frame
+  on average over the reports in which it built any (43 of 52), in 2.4 ms
+  a frame of its own time; at most 5.3 meshes and 8.6 ms a frame. None of
+  that is in a frame's own time. The main thread's wait for the worker's
+  model preparation was never more than 0.5 ms a frame.
+- No error was reported in any of the three logs.
+
+What these do not show:
+
+- `xgl_smp 0` switches off the whole worker, including the model
+  preparation it has done since before 0.1.22. The 1.4 FPS is therefore
+  the gain from the worker as a whole, not from the wall meshes of 0.1.22
+  alone.
+- Each mode was run once; the method above asks for the median of several.
+- Whether walls coming into view are cut along their shapes sooner is a
+  matter for the eye, with the `e1m1` walk above. It has not been reported
+  yet.
+- The single-processor machine was not run with this version.
