@@ -164,29 +164,36 @@ on the Sun ZX, and how the renderer uses it, is in
 
 ### Memory limits
 
-The existing Solaris main allocates a 16 MiB engine heap. World geometry
-cache storage is capped at another 8 MiB, CPU material pixels and optional
-filter levels at another 8 MiB, and alias color caches at 1 MiB. The alias
-mesh cache, its fixed entry table, the normal tables and the reusable work
-array together are capped at another 1 MiB. The XGL audio ring is 32 KiB,
-building world meshes uses about 0.35 MiB of fixed scratch space, and a
-multiprocessor worker adds about 0.9 MiB, besides the meshes it has built
-and the main thread has not yet taken into the world cache, 32 at the most.
-Cutting walls along
-[texture shapes](docs/render.md#texture-shapes) uses another 0.25 MiB of
-fixed scratch space and keeps about 3 KiB for each texture that has shapes;
-examining a texture borrows memory while a map loads, 0.3 MiB for one of 64
-texels square and about 4 MiB for the largest examined, 256 square; with a
-worker two are examined at a time.
-Native contexts, window buffers, program data and
-library allocations are additional. These limits are not a measurement of
-total process memory.
-A full world cache releases detailed meshes that have not been drawn recently
-and otherwise falls back to complete coarse faces; exceeding the CPU material
-limit reports an error rather than silently dropping assets. While a map
-loads, the textures of the map before are still held within that limit, so
-that those both maps have need not be prepared twice; they are released
-first if the limit is reached.
+XGLQuake uses **about 40 MiB at the most**, plus the XGL and X libraries and
+the window's buffers, and up to 8 MiB more for a moment while a map loads.
+This is the sum of the limits below, not a measurement of the running
+process, and it has not been run in less than the test machine's 128 MB.
+
+| What | At most |
+| --- | ---: |
+| Quake's own heap, taken whole at startup | 16 MiB |
+| World meshes | 8 MiB |
+| Texture pixels | 8 MiB |
+| Model colors and model meshes, 1 MiB each | 2 MiB |
+| Program and fixed work space (estimated from a build on another machine) | about 4 MiB |
+| Helper thread on a multiprocessor, with meshes waiting to be taken | about 1 to 2 MiB |
+| **Total** | **about 40 MiB** |
+| Examining textures for shapes, only while a map loads | up to 8 MiB |
+
+The mesh, texture and model limits fill only as far as a map needs. When the world mesh
+limit is reached, detailed meshes not drawn recently are released and faces
+fall back to their coarse meshes; when the texture limit is reached, the
+textures kept from the map before are released first, and beyond that the
+game stops with an error rather than drop textures silently. The smaller
+items are listed under
+[memory limits in detail](docs/render.md#memory-limits-in-detail).
+
+To see what the running game actually uses on Solaris, in kilobytes (total
+and in RAM):
+
+```sh
+/usr/bin/ps -e -o vsz,rss,comm | grep xglquake
+```
 
 ### Solaris audio and hardware interfaces
 

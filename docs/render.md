@@ -1052,3 +1052,32 @@ While the opaque console slides over the view, the 3D clip boundary follows
 its lower edge without changing the camera or scaling the exposed scene.
 One device pixel overlaps beneath the panel to avoid seams. Fully covered
 views submit no 3D geometry; simulation continues normally.
+
+## Memory limits in detail
+
+The [README](../README.md#memory-limits) has the summary and an approximate
+total.
+
+The existing Solaris main allocates a 16 MiB engine heap. World geometry
+cache storage is capped at another 8 MiB, CPU material pixels and optional
+filter levels at another 8 MiB, and alias color caches at 1 MiB. The alias
+mesh cache, its fixed entry table, the normal tables and the reusable work
+array together are capped at another 1 MiB. The XGL audio ring is 32 KiB,
+building world meshes uses about 0.35 MiB of fixed scratch space, and a
+multiprocessor worker adds about 0.9 MiB, besides the meshes it has built
+and the main thread has not yet taken into the world cache, 32 at the most.
+Cutting walls along
+[texture shapes](#texture-shapes) uses another 0.25 MiB of
+fixed scratch space and keeps about 3 KiB for each texture that has shapes;
+examining a texture borrows memory while a map loads, 0.3 MiB for one of 64
+texels square and about 4 MiB for the largest examined, 256 square; with a
+worker two are examined at a time.
+Native contexts, window buffers, program data and
+library allocations are additional. These limits are not a measurement of
+total process memory.
+A full world cache releases detailed meshes that have not been drawn recently
+and otherwise falls back to complete coarse faces; exceeding the CPU material
+limit reports an error rather than silently dropping assets. While a map
+loads, the textures of the map before are still held within that limit, so
+that those both maps have need not be prepared twice; they are released
+first if the limit is reached.
