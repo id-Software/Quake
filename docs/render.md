@@ -1053,7 +1053,7 @@ its lower edge without changing the camera or scaling the exposed scene.
 One device pixel overlaps beneath the panel to avoid seams. Fully covered
 views submit no 3D geometry; simulation continues normally.
 
-## Memory limits in detail
+### Memory limits in detail
 
 The [README](../README.md#memory-limits) has the summary and an approximate
 total.
