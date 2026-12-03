@@ -212,9 +212,24 @@ still cause a gap; this is not an independent audio thread.
 
 ### SMP
 
-Multiple processors are used by default if detected. This may be disabled by
-`+xgl_smp on` and forced by `+xgl_smp off`. This offers a modest benefit to
-both load time (finding shapes in wall textures) and render time (triangle preparation).
+A second processor is used by default if one is detected online. This may
+be disabled by `+xgl_smp off` and requested by `+xgl_smp on`; `auto` restores
+the default. The setting is saved in `config.cfg`. One helper thread is
+started, however many processors there are, and it does three things:
+
+- shares the work of loading a map: finding shapes in wall textures and
+  fitting model colors to skins;
+- prepares models (triangle preparation) while the main thread draws the
+  world;
+- builds the detailed and cut wall meshes, so that walls coming into view
+  need not wait for the main thread to get to them.
+
+Measured with XGLQuake 0.1.23 on the SS10 with two 60 MHz SM61s and the ZX,
+`demo1` at 320x240: the shared map-loading work took about half as long
+(7.6 s to 3.9 s) and the frame rate rose modestly, by about 7% (19.7 to
+21.1 FPS). On one processor `on` starts the helper but it builds no wall
+meshes, and is not expected to help. Details and method are in
+[testing](docs/test.md#measured-with-two-processors-xglquake-0123).
 
 ## More documentation
 
