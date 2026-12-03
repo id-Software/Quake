@@ -243,7 +243,8 @@ on the main thread; the setting is saved in `config.cfg`. Measured with
 XGLQuake 0.1.26 on the SS10 with two SM61s and the ZX, `demo1` at 320x240:
 20.7 FPS with the switch on the main thread, 23.1 FPS with the thread, about
 12% more. See
-[testing](docs/test.md#measured-xglquake-0126).
+[testing](docs/test.md#measured-xglquake-0126). With the weapon in hand
+prepared by the helper as well (0.1.27), the same run gave 24.0 FPS.
 
 ## More documentation
 

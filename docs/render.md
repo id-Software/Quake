@@ -788,7 +788,9 @@ main thread reaches the models it runs any jobs the worker has not started,
 waits for the one in progress, and submits the results to XGL in drawing
 order. The weapon in hand is prepared the same way, after the other models,
 and drawn last (from XGLQuake 0.1.27; before that the main thread prepared
-it). Models with cold caches use the serial path, and so does the weapon if
+it). Measured on the SPARCstation 10 with two 60 MHz SM61s and the ZX,
+`demo1` at 320x240, one run each: 23.1 FPS with 0.1.26, 24.0 FPS with
+0.1.27, which is 1.6 ms a frame, about 4%. Models with cold caches use the serial path, and so does the weapon if
 its cache is cold or the frame has no room left. If the worker fails to start, the renderer reports the failure and continues
 serially.
 
