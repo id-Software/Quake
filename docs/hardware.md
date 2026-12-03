@@ -186,7 +186,7 @@ documentation, not from trial.
 | Hardware | `xgl_quality` | Expected |
 | --- | --- | --- |
 | ZX, TurboZX | `zx` (medium) | Works: the board the renderer was made on. |
-| Creator3D | `creator` (high) | Should work as it is. 24-bit windows with hardware double buffering and Z through XGL. See the note on gamma in [setup](setup.md). |
+| Creator3D | `creator` (high) | Works. 24-bit windows with hardware double buffering and Z through XGL. See the note on gamma in [setup](setup.md). |
 | Elite3D | `elite` (ultra) | Should work as it is, by the same reasoning; its XGL support is assumed, not confirmed. |
 | Creator (not 3D) | none | Will not work: no double buffering or Z for 24-bit windows. |
 | SX (SPARCstation 10SX, 20) | `sx` (low) | Works as it is, at about a quarter of the ZX's speed for each triangle; see below. |
