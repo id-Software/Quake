@@ -1,7 +1,7 @@
 # XGLQuake
 
 XGLQuake ports WinQuake 1.06 to Sun XGL on Solaris, targeting a SPARCstation
-10 with a 60 MHz SM61 processor, 64 MB RAM, and Sun ZX (Leo) graphics. It
+10 with a 60 MHz SM61 processor, 128 MB RAM, and Sun ZX (Leo) graphics. It
 approximates textures with sampled-color polygons and draws the HUD and menus
 with native XGL text and geometry. A similar approach can be seen at
 [testglobe.dev](https://testglobe.dev/web). XGLQuake originated as a port
@@ -163,6 +163,8 @@ on the Sun ZX, and how the renderer uses it, is in
 [Measured on the Sun ZX](docs/hardware.md).
 
 ### Memory limits
+
+Minimum system memory has not been determined.
 
 Measured during a game on the SPARCstation 10 with the ZX (one reading,
 3 December 2026): **about 28 MiB in RAM**, and 95 MiB of address space.
