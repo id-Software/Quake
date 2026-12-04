@@ -6,6 +6,6 @@
 #ifndef XGL_VERSION_H
 #define XGL_VERSION_H
 
-#define XGL_VERSION "0.1.31"
+#define XGL_VERSION "0.1.32"
 
 #endif

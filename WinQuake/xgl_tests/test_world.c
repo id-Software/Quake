@@ -1832,12 +1832,12 @@ static void test_dynamic_light_range(void)
 }
 
 /* xgl_flatwall: a wall not cut along shapes is one color, its texture's
- * mean, and the texture is not sampled at its vertices; the mesh is as
- * finely divided as without the setting, and the light still varies across
- * it. Changing the setting makes the walls again. */
+ * mean, and the texture is not sampled at all: not at its vertices, and not
+ * to decide where triangles go, so that a pattern the wall does not show
+ * earns none. Changing the setting makes the walls again. */
 static void test_flat_walls(void)
 {
-    int i, c, count, calls;
+    int i, c, count, calls, flat_count;
     float ratio;
     setup_world();
     pattern_material = 1;
@@ -1852,20 +1852,21 @@ static void test_flat_walls(void)
     xgl_flatwall.value = 1;
     calls = box_calls;
     begin_frame(); begin_frame();
-    /* ...flat: the same number of triangles, every vertex in the ratio
-     * 60:120:180 whatever its light, and no more samples of the texture
-     * than building the mesh takes without the setting. */
-    assert(captured_count == count && average_calls > 0);
-    for (i = 0; i < count; ++i) {
+    /* ...flat: every vertex in the ratio 60:120:180 whatever its light,
+     * the texture not sampled once, and under even light fewer triangles
+     * than the pattern earned. */
+    flat_count = captured_count;
+    assert(flat_count >= 6 && flat_count < count && average_calls > 0);
+    for (i = 0; i < flat_count; ++i) {
         ratio = captured[i].color.rgb[0] / 60;
         assert(ratio > 0);
         for (c = 1; c < 3; ++c)
             assert(fabs(captured[i].color.rgb[c] - ratio * 60 * (c + 1)) < .01f);
     }
-    assert(box_calls - calls <= calls);
+    assert(box_calls == calls);
     calls = average_calls;
     begin_frame();
-    assert(average_calls == calls && captured_count == count);
+    assert(average_calls == calls && captured_count == flat_count);
     xgl_flatwall.value = 0;
     begin_frame(); begin_frame();
     for (i = 0; i < count; ++i)

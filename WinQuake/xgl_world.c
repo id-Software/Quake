@@ -540,7 +540,10 @@ static void XGL_BuildSample (msurface_t *surface, texture_t *texture,
     vertex->spacing = spacing;
     XGL_LightSamplesAt(surface, vertex->st[0], vertex->st[1], vertex->samples);
     rgb[0] = rgb[1] = rgb[2] = 128;
-    if (texture)
+    /* A wall drawn in one color (xgl_flatwall) is judged in that color:
+     * its triangles then go where the light changes, and none to shapes of
+     * a texture that the wall does not show. */
+    if (texture && !(xgl_flatwall.value && XGL_TextureAverage(texture->gl_texturenum, rgb)))
         XGL_SampleTextureBox(texture->gl_texturenum, vertex->st[0], vertex->st[1],
                              spacing * XGL_DETAIL_FILTER, rgb);
     light = XGL_StaticLight(surface, vertex->samples) * (1.0f / 255);
