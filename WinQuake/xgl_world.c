@@ -193,6 +193,7 @@ static int xgl_pvs_novis;
 /* The settings the cached meshes were built with. */
 static float xgl_cache_step, xgl_cache_error, xgl_cache_face, xgl_cache_edge, xgl_cache_density;
 static float xgl_cache_shapes, xgl_cache_worth, xgl_cache_pieces, xgl_cache_shade, xgl_cache_grain;
+static float xgl_cache_flat;
 /* The wall cut along shapes whose turn it is to be made coarser, and the
  * frame its turn began in. */
 static int xgl_coarsen_frame = -1;
@@ -247,6 +248,10 @@ cvar_t xgl_shapereach = {"xgl_shapereach", "1.25", false, false, 0, NULL};
 /* Whether a piece's color runs across it as its part of the texture does,
  * or, at 0, each piece is of one color. */
 cvar_t xgl_shapeshade = {"xgl_shapeshade", "1", false, false, 0, NULL};
+/* 1: a wall that is not cut along its texture's shapes has one color, the
+ * mean of its texture, at every vertex; its mesh is as fine as ever, for
+ * the light. 0: each vertex has the texture's color where it is. */
+cvar_t xgl_flatwall = {"xgl_flatwall", "0", false, false, 0, NULL};
 /* Above zero, textures with grain are also judged with their grain left
  * out: see XGL_ShapesJudge. */
 cvar_t xgl_shapegrain = {"xgl_shapegrain", ".6", false, false, 0, NULL};
@@ -2233,8 +2238,13 @@ static void XGL_SampleMeshMaterials (xgl_surface_mesh_t *mesh, const msurface_t 
     const xgl_shape_tree_t *tree;
     const xgl_shape_shade_t *shades;
     const byte *colors;
-    int i, node, looked;
+    byte flat[3];
+    int i, node, looked, flat_wall;
     tree = NULL; colors = NULL; shades = NULL; looked = 0;
+    /* xgl_flatwall: the vertices of a wall not cut along shapes all have
+     * the mean color of its texture; an animated texture's, of the frame
+     * now showing. */
+    flat_wall = xgl_flatwall.value && XGL_TextureAverage(texture->gl_texturenum, flat);
     for (i = 0, vertex = mesh->data; i < mesh->unique; ++i, ++vertex) {
         if ((i & 255) == 255) XGL_AudioUpdate();
         vertex->material[0] = vertex->material[1] = vertex->material[2] = 128;
@@ -2255,6 +2265,11 @@ static void XGL_SampleMeshMaterials (xgl_surface_mesh_t *mesh, const msurface_t 
             else XGL_SampleTextureBox(texture->gl_texturenum,
                                       vertex->st[0] + (tree ? tree->origin[0] : 0),
                                       vertex->st[1] + (tree ? tree->origin[1] : 0), 2, vertex->material);
+            continue;
+        }
+        if (flat_wall) {
+            vertex->material[0] = flat[0]; vertex->material[1] = flat[1];
+            vertex->material[2] = flat[2];
             continue;
         }
         XGL_SampleTextureBox(texture->gl_texturenum, vertex->st[0], vertex->st[1],
@@ -2633,6 +2648,7 @@ static int XGL_BuildSettingsChanged (void)
            xgl_cache_worth != xgl_shapeworth.value ||
            xgl_cache_pieces != xgl_shapedensity.value ||
            xgl_cache_shade != xgl_shapeshade.value ||
+           xgl_cache_flat != xgl_flatwall.value ||
            xgl_cache_grain != xgl_shapegrain.value;
 }
 
@@ -2755,6 +2771,7 @@ static void XGL_WorldSetup (void)
     xgl_cache_worth = xgl_shapeworth.value;
     xgl_cache_pieces = xgl_shapedensity.value;
     xgl_cache_shade = xgl_shapeshade.value;
+    xgl_cache_flat = xgl_flatwall.value;
     xgl_cache_grain = xgl_shapegrain.value;
     /* Which textures have shapes depends on how those with grain are
      * judged: if that has changed they are all examined again, below. */

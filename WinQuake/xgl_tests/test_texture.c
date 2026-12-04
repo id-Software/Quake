@@ -149,6 +149,11 @@ static void test_box_samples(void)
         for (x = 0; x < 16; ++x) pixels[y * 16 + x] = (byte)(x < 8 ? 10 : 200);
     id = XGL_LoadTexture("box", 16, 16, pixels, false, false);
     assert(id > 0);
+    /* The mean of the whole image: half of each. */
+    assert(XGL_TextureAverage(id, rgb));
+    for (c = 0; c < 3; ++c)
+        assert(rgb[c] == (xgl_palette[10 * 3 + c] + xgl_palette[200 * 3 + c] + 1) / 2);
+    assert(!XGL_TextureAverage(0, rgb) && !XGL_TextureAverage(id, NULL));
     /* Below four texels: the nearest texel, no filtering. */
     assert(XGL_SampleTextureBox(id, 7.9f, 3, 2, rgb));
     for (c = 0; c < 3; ++c) assert(rgb[c] == xgl_palette[10 * 3 + c]);

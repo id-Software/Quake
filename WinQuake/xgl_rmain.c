@@ -31,6 +31,7 @@ cvar_t r_novis = {"r_novis", "0", false, false, 0, NULL};
 extern cvar_t xgl_subdivide, xgl_detailtris, xgl_detaildistance, xgl_detailbuild;
 extern cvar_t xgl_detailerror, xgl_detailface, xgl_detailedge, xgl_detaildensity;
 extern cvar_t xgl_shapes, xgl_shapeworth, xgl_shapedensity, xgl_shapereach, xgl_shapeshade, xgl_shapegrain;
+extern cvar_t xgl_flatwall;
 void V_SetContentsColor(int contents);
 
 void R_InitTextures (void)
@@ -217,6 +218,7 @@ void R_Init (void)
     Cvar_RegisterVariable(&xgl_shapedensity);
     Cvar_RegisterVariable(&xgl_shapereach);
     Cvar_RegisterVariable(&xgl_shapeshade);
+    Cvar_RegisterVariable(&xgl_flatwall);
     Cvar_RegisterVariable(&xgl_shapegrain);
     Cmd_AddCommand("timerefresh", XGL_TimeRefresh_f);
     Cmd_AddCommand("xgl_quality", XGL_Quality_f);

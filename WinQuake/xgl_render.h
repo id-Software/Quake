@@ -137,6 +137,8 @@ qboolean XGL_SampleTextureFiltered(int id, float s, float t,
 /* The mean color of a box of texels about footprint wide around (s, t),
  * all three in texels. Integer averaging of reduced images; no translation. */
 qboolean XGL_SampleTextureBox(int id, float s, float t, float footprint, byte rgb[3]);
+/* The mean color of the whole texture image. */
+qboolean XGL_TextureAverage(int id, byte rgb[3]);
 const byte *XGL_TextureTexels(int id, int *width, int *height);
 /* xgl_shapes.c: a wall texture divided into pieces of nearly one color, for
  * walls drawn as those pieces. The division is a tree: node 0 is the whole

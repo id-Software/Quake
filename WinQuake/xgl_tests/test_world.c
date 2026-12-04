@@ -374,6 +374,16 @@ qboolean XGL_SampleTextureFiltered(int texture, float s, float t, float fs, floa
     return XGL_SampleTexture(texture, s, t, rgb, translation);
 }
 
+/* xgl_flatwall asks for the mean color of the whole texture. */
+static int average_calls;
+qboolean XGL_TextureAverage(int texture, byte rgb[3])
+{
+    assert(texture > 0 && rgb);
+    ++average_calls;
+    rgb[0] = 60; rgb[1] = 120; rgb[2] = 180;
+    return true;
+}
+
 /* Wall meshes use the box sampler, in texels of the 128-texel test texture. */
 qboolean XGL_SampleTextureBox(int texture, float s, float t, float footprint, byte rgb[3])
 {
@@ -640,6 +650,7 @@ static void setup_world(void)
      * but in the tests of them. */
     xgl_shapeworth.value = 1; xgl_shapedensity.value = 1; xgl_shapereach.value = 1;
     xgl_shapeshade.value = 0; xgl_shapegrain.value = 0;
+    xgl_flatwall.value = 0; average_calls = 0;
     shape_texels[0] = shape_texels[1] = NULL; texel_calls = 0; printed[0] = 0;
     share_seconds = share_calls = 0;
     assert(!background_waiting_count && !background_finished_count && !scratch_held);
@@ -1817,6 +1828,49 @@ static void test_dynamic_light_range(void)
     assert(!XGL_BrushEntityLights(&entity));
     r_fullbright.value = 0; test_ambient = 1;
     cl_numvisedicts = 0;
+    XGL_WorldShutdown();
+}
+
+/* xgl_flatwall: a wall not cut along shapes is one color, its texture's
+ * mean, and the texture is not sampled at its vertices; the mesh is as
+ * finely divided as without the setting, and the light still varies across
+ * it. Changing the setting makes the walls again. */
+static void test_flat_walls(void)
+{
+    int i, c, count, calls;
+    float ratio;
+    setup_world();
+    pattern_material = 1;
+    xgl_detailtris.value = 4096;
+    begin_frame(); begin_frame();
+    count = captured_count;
+    assert(count > 6 && box_calls > 0 && !average_calls);
+    /* Sampled: the pattern shows, so the vertices differ in hue... */
+    for (i = 0; i < count; ++i)
+        if (fabs(captured[i].color.rgb[0] * 3 - captured[i].color.rgb[2]) > .001f) break;
+    assert(i < count);
+    xgl_flatwall.value = 1;
+    calls = box_calls;
+    begin_frame(); begin_frame();
+    /* ...flat: the same number of triangles, every vertex in the ratio
+     * 60:120:180 whatever its light, and no more samples of the texture
+     * than building the mesh takes without the setting. */
+    assert(captured_count == count && average_calls > 0);
+    for (i = 0; i < count; ++i) {
+        ratio = captured[i].color.rgb[0] / 60;
+        assert(ratio > 0);
+        for (c = 1; c < 3; ++c)
+            assert(fabs(captured[i].color.rgb[c] - ratio * 60 * (c + 1)) < .01f);
+    }
+    assert(box_calls - calls <= calls);
+    calls = average_calls;
+    begin_frame();
+    assert(average_calls == calls && captured_count == count);
+    xgl_flatwall.value = 0;
+    begin_frame(); begin_frame();
+    for (i = 0; i < count; ++i)
+        if (fabs(captured[i].color.rgb[0] * 3 - captured[i].color.rgb[2]) > .001f) break;
+    assert(captured_count == count && i < count);
     XGL_WorldShutdown();
 }
 
@@ -5123,6 +5177,7 @@ int main(void)
     test_dynamic_light_range();
     test_illuminated_copies();
     test_map_load_prebuild();
+    test_flat_walls();
     test_detail_build_limit();
     test_detail_hysteresis();
     test_detail_eviction();

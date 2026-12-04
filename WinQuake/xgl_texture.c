@@ -39,6 +39,9 @@ typedef struct {
     byte *pixels, *filtered;
     size_t filter_bytes, filter_offset[XGL_FILTER_LEVELS];
     int filter_levels, filter_attempted;
+    /* The mean color of the whole image, once it has been asked for. */
+    int averaged;
+    byte average[3];
     unsigned int revision;
 } xgl_material_t;
 
@@ -206,6 +209,7 @@ int XGL_LoadTexture (char *identifier, int width, int height, byte *data,
     material->filtered = NULL;
     material->filter_bytes = 0;
     material->filter_levels = material->filter_attempted = 0;
+    material->averaged = 0;
     material->pixels = (byte *)malloc (pixels);
     if (!material->pixels)
     {
@@ -297,6 +301,40 @@ const byte *XGL_TextureTexels(int id, int *width, int *height)
 }
 
 static void XGL_BuildTextureFilter(xgl_material_t *material);
+
+/* The mean color of a whole texture image, every texel counted once. It is
+ * worked out when first asked for and kept until the image is replaced. The
+ * main thread and the worker may both ask: each would store the same bytes,
+ * and the mark that they are there is set after them. */
+qboolean XGL_TextureAverage(int id, byte rgb[3])
+{
+    xgl_material_t *material;
+    unsigned long count[256], sum[3], total;
+    const byte *pixel, *end;
+    int i, c;
+    if (!rgb || id <= 0 || id > XGL_MAX_MATERIALS) return false;
+    material = &xgl_materials[id-1];
+    if (!material->pixels || material->width <= 0 || material->height <= 0) return false;
+    if (!material->averaged) {
+        /* How often each palette entry occurs, then one sum over the
+         * palette: a pass of byte reads over the image. */
+        memset(count, 0, sizeof(count));
+        pixel = material->pixels;
+        end = pixel + (size_t)material->width * material->height;
+        while (pixel < end) ++count[*pixel++];
+        total = (unsigned long)material->width * material->height;
+        sum[0] = sum[1] = sum[2] = 0;
+        for (i = 0; i < 256; ++i) {
+            if (!count[i]) continue;
+            /* At most 1024x1024 texels of 255: within 32 bits. */
+            for (c = 0; c < 3; ++c) sum[c] += count[i] * xgl_palette[i * 3 + c];
+        }
+        for (c = 0; c < 3; ++c) material->average[c] = (byte)((sum[c] + total / 2) / total);
+        material->averaged = 1;
+    }
+    rgb[0] = material->average[0]; rgb[1] = material->average[1]; rgb[2] = material->average[2];
+    return true;
+}
 
 void XGL_TexturePrepare(int id)
 {
