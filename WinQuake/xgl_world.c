@@ -251,7 +251,7 @@ cvar_t xgl_shapeshade = {"xgl_shapeshade", "1", false, false, 0, NULL};
 /* 1: a wall that is not cut along its texture's shapes has one color, the
  * mean of its texture, at every vertex; its mesh is as fine as ever, for
  * the light. 0: each vertex has the texture's color where it is. */
-cvar_t xgl_flatwall = {"xgl_flatwall", "0", false, false, 0, NULL};
+cvar_t xgl_flatwall = {"xgl_flatwall", "1", false, false, 0, NULL};
 /* Above zero, textures with grain are also judged with their grain left
  * out: see XGL_ShapesJudge. */
 cvar_t xgl_shapegrain = {"xgl_shapegrain", ".6", false, false, 0, NULL};
